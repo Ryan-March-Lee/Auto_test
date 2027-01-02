@@ -85,7 +85,9 @@ from presentation.qt.resume_view_model import (
     InterruptionKind,
     InterruptionRecord,
     LogicalPointIdentity,
+    ProtectionRecord,
     RecoveryRecord,
+    ResumeStartPosition,
     ScanRound,
     ScanRoundStatus,
     ResumeManagementViewModel,
@@ -336,6 +338,7 @@ class _StoredTask:
         protection=None,
         attempts: tuple[AttemptRecord, ...] = (),
         rounds: tuple[ScanRound, ...] = (),
+        recoveries: tuple[RecoveryRecord, ...] = (),
         cal_body: bytes | None = None,
         publish_intents: int = 0,
         manifest_completed: bool = False,
@@ -360,6 +363,7 @@ class _StoredTask:
         self.resume_state = resume_state
         self.attempts = list(attempts)
         self.rounds = list(rounds)
+        self.recoveries = list(recoveries)
         self.interruption = interruption
         self.protection = protection
         self.publish_intents = publish_intents
@@ -453,7 +457,7 @@ class _StoredTask:
             frozen_documents=tuple(refs),
             rounds=tuple(self.rounds),
             attempts=tuple(self.attempts),
-            recoveries=(),
+            recoveries=tuple(self.recoveries),
             points=tuple(self.points),
         )
 
@@ -1944,6 +1948,200 @@ class ResumeLoadPositionTests(unittest.TestCase):
         self.assertIn(_sha(task.config_body), proj.config_summary)
         self.assertIn(_sha(cal_bytes), proj.calibration_summary)
         self.assertTrue(proj.calibration_body)
+
+    @staticmethod
+    def _amplifier_protection_task(
+        backend: FakeStorageBackend,
+        *,
+        authorized_rescan: bool,
+        active_protection: bool = False,
+    ) -> _StoredTask:
+        sid = build_stage_task_id(RUN_A, "amplifier")
+        freqs = (1.0, 2.0)
+        powers = (-20.0, -15.0, -10.0, -5.0)
+        triggered_point = LogicalPointIdentity(
+            stage_task_id=sid,
+            measurement_type="amplifier",
+            scan_round=1,
+            frequency_ghz=1.0,
+            power_dbm=-15.0,
+        )
+        protection = ProtectionRecord(
+            stage_task_id=sid,
+            triggered=True,
+            active=active_protection,
+            operator_cleared=not active_protection,
+            trigger_reason="DUT 输入功率保护触发",
+            triggered_round=1,
+            triggered_point=triggered_point,
+            cleared_at=None if active_protection else "2026-12-24T01:06:00Z",
+            armed=False,
+        )
+        points: list[CommittedPoint] = []
+        # 保护中止轮旧提交点（只读保留，不进入后续闭合）。
+        for power in powers[:2]:
+            points.append(
+                _make_point(sid, "amplifier", 1.0, power=power, scan_round=1)
+            )
+        # 授权重扫闭合轮（轮 2 完整 4 点闭合 1.0）。
+        for power in powers:
+            points.append(
+                _make_point(sid, "amplifier", 1.0, power=power, scan_round=2)
+            )
+        # 轮 2 闭合 1.0 后在 2.0 中断，仅提交前两个功率点。
+        for power in powers[:2]:
+            points.append(
+                _make_point(sid, "amplifier", 2.0, power=power, scan_round=3)
+            )
+        rounds = (
+            ScanRound(
+                stage_task_id=sid,
+                scan_round=1,
+                status=ScanRoundStatus.PROTECTION_ABORTED,
+                started_at="2026-12-24T01:05:50Z",
+                ended_at="2026-12-24T01:05:55Z",
+                protection_triggered=True,
+            ),
+            ScanRound(
+                stage_task_id=sid,
+                scan_round=2,
+                status=ScanRoundStatus.COMPLETED,
+                started_at="2026-12-24T01:06:06Z",
+                ended_at="2026-12-24T01:06:30Z",
+            ),
+            ScanRound(
+                stage_task_id=sid,
+                scan_round=3,
+                status=ScanRoundStatus.INTERRUPTED,
+                started_at="2026-12-24T01:07:05Z",
+                ended_at="2026-12-24T01:07:20Z",
+            ),
+        )
+        interruption_rescan = InterruptionRecord(
+            stage_task_id=sid,
+            attempt_id=2,
+            started_at="2026-12-24T01:06:05Z",
+            interrupted_at="2026-12-24T01:06:40Z",
+            time_known=True,
+            reason_known=True,
+            kind=InterruptionKind.MANUAL_STOP,
+            abnormal=False,
+        )
+        attempts: tuple[AttemptRecord, ...] = (
+            AttemptRecord(
+                stage_task_id=sid,
+                attempt_id=2,
+                started_at="2026-12-24T01:06:05Z",
+                ended_at="2026-12-24T01:06:40Z",
+                outcome=AttemptOutcome.STOPPED,
+                interruption=interruption_rescan,
+            ),
+        )
+        recoveries: tuple[RecoveryRecord, ...] = ()
+        if authorized_rescan:
+            recoveries = (
+                RecoveryRecord(
+                    stage_task_id=sid,
+                    attempt_id=2,
+                    resumed_at="2026-12-24T01:06:04Z",
+                    start_position=ResumeStartPosition(
+                        stage_task_id=sid,
+                        stage="amplifier",
+                        scan_round=2,
+                        path=None,
+                        frequency_ghz=1.0,
+                        power_dbm=powers[0],
+                        target_input_dbm=None,
+                        reason="protection_rescan",
+                    ),
+                    explicit_continue=True,
+                    safety_check_id="ui-d3-authorized-rescan",
+                    protection_rescan=True,
+                ),
+            )
+        markers = CompletionMarkers(
+            stage_task_id=sid,
+            scan_round=1,
+            completed_frequencies=(1.0,),
+        )
+        interruption = InterruptionRecord(
+            stage_task_id=sid,
+            attempt_id=3,
+            started_at="2026-12-24T01:07:05Z",
+            interrupted_at="2026-12-24T01:07:20Z",
+            time_known=True,
+            reason_known=True,
+            kind=InterruptionKind.MANUAL_STOP,
+            abnormal=False,
+        )
+        task = _StoredTask(
+            run_id=RUN_A,
+            stage="amplifier",
+            freqs=freqs,
+            powers=powers,
+            display_name="功放保护重扫闭合后中断",
+            points=points,
+            markers=markers,
+            valid_frequencies=(1.0,),
+            last_committed=RecoveryPosition(
+                stage_task_id=sid,
+                scan_round=3,
+                point=points[-1].point,
+                valid_points=len(points),
+            ),
+            interruption=interruption,
+            protection=protection,
+            attempts=attempts,
+            rounds=rounds,
+            recoveries=recoveries,
+        )
+        task.progress = replace(
+            task.progress,
+            scan_round=3,
+            markers=replace(task.progress.markers, scan_round=3),
+        )
+        return backend.add(task)
+
+    def test_amplifier_protection_rescan_closed_then_interrupted_projects_next_frequency(self):
+        backend = FakeStorageBackend()
+        task = self._amplifier_protection_task(backend, authorized_rescan=True)
+        vm, _, _, _ = ResumeDiscoveryAndCategoryTests()._build_vm(backend)
+        proj = vm.load_task(task.sid)
+        self.assertIsNotNone(proj)
+        self.assertIsNotNone(proj.next_start)
+        self.assertEqual(proj.next_start.reason, "unfinished_frequency")
+        self.assertAlmostEqual(proj.next_start.frequency_ghz, 2.0, places=9)
+        self.assertAlmostEqual(proj.next_start.power_dbm, -20.0, places=9)
+        self.assertEqual(proj.next_start.scan_round, 4)
+        # 页面文案同步指向未闭合的 2.0 GHz 与首个计划功率点，不再回到旧保护触发频点 1.0。
+        self.assertIn("2", proj.next_position_text)
+        self.assertIn("GHz", proj.next_position_text)
+        self.assertIn("下一计划功率点", proj.power_point_text)
+        self.assertIn("-20", proj.power_point_text)
+        self.assertNotIn("protection_rescan", proj.next_position_text)
+
+    def test_amplifier_protection_rescan_requires_authorized_closure_and_blocks_active(self):
+        # 未授权闭合触发频点（缺少授权 RecoveryRecord）：仍优先保护重扫触发频点 1.0。
+        backend = FakeStorageBackend()
+        task = self._amplifier_protection_task(backend, authorized_rescan=False)
+        vm, _, _, _ = ResumeDiscoveryAndCategoryTests()._build_vm(backend)
+        proj = vm.load_task(task.sid)
+        self.assertIsNotNone(proj)
+        self.assertIsNotNone(proj.next_start)
+        self.assertEqual(proj.next_start.reason, "protection_rescan")
+        self.assertAlmostEqual(proj.next_start.frequency_ghz, 1.0, places=9)
+        self.assertAlmostEqual(proj.next_start.power_dbm, -20.0, places=9)
+        self.assertEqual(proj.next_start.scan_round, 4)
+
+        # 活动保护未清除：页面不给出可续测下一位置，保持 fail-closed 投影。
+        active_backend = FakeStorageBackend()
+        active_task = self._amplifier_protection_task(
+            active_backend, authorized_rescan=True, active_protection=True
+        )
+        active_vm, _, _, _ = ResumeDiscoveryAndCategoryTests()._build_vm(active_backend)
+        active_proj = active_vm.load_task(active_task.sid)
+        self.assertIsNotNone(active_proj)
+        self.assertIsNone(active_proj.next_start)
 
 
 class ResumeConfigAndContinueTests(unittest.TestCase):

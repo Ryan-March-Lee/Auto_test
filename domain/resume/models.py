@@ -654,6 +654,9 @@ class ResumeFacts:
     # 阶段删除资格双事实：交付资格（交付态 MEASURING 且未测完/未占用）与归属安全。
     delete_delivery_eligible: bool = False
     delete_ownership_clear: bool = False
+    # 保护触发频点是否仍需保护重扫：默认 True 保持既有保守校验；共享权威计划确认
+    # 触发频点已由授权租约轮闭合后可显式置 False，允许普通未闭合频点起点。
+    protection_rescan_required: bool = True
 
     def __post_init__(self) -> None:
         for name in (
@@ -668,6 +671,7 @@ class ResumeFacts:
             "rescan_requested",
             "delete_delivery_eligible",
             "delete_ownership_clear",
+            "protection_rescan_required",
         ):
             _require_bool(getattr(self, name), name)
         if self.protection_triggered_point is not None and not isinstance(
@@ -855,7 +859,7 @@ def evaluate_resume_transition(
             )
         if start is None:
             return _resume_reject(current, checked_event, "resume_start_required")
-        if triggered is not None:
+        if triggered is not None and facts.protection_rescan_required:
             if not _protection_rescan_start_matches(triggered, start):
                 return _resume_reject(
                     current, checked_event, "protection_rescan_wrong_start"
@@ -866,7 +870,9 @@ def evaluate_resume_transition(
             to_state=target,
             event=checked_event,
             rescan_start=start,
-            requires_protection_rescan=triggered is not None,
+            requires_protection_rescan=(
+                triggered is not None and facts.protection_rescan_required
+            ),
         )
 
     return ResumeTransitionDecision(
@@ -1260,6 +1266,182 @@ def plan_driver_mapping_resume_rounds(
     return tuple(
         (frequency, next_round + index)
         for index, frequency in enumerate(incomplete_frequencies)
+    )
+
+
+@dataclass(frozen=True)
+class AmplifierResumePlan:
+    """主功放续测唯一权威计划：安全门、服务与展示共享同一结果。"""
+
+    pending_frequencies: tuple[float, ...]
+    next_scan_round: int
+    protection_rescan: bool
+    protection_rescan_required: bool
+    start_frequency_ghz: float | None
+
+
+def amplifier_protection_rescan_required(
+    rounds: Iterable[ScanRound],
+    points: Iterable[CommittedPoint],
+    attempts: Iterable[AttemptRecord],
+    recoveries: Iterable[RecoveryRecord],
+    grid: PlannedMeasurementGrid,
+    *,
+    protection: ProtectionRecord | None,
+    closed_frequencies: Iterable[float],
+) -> bool:
+    """保护触发频点是否仍需由授权租约从首计划功率点新轮重扫。
+
+    不能仅凭触发轮之后出现闭合轮或更大轮号就判定已重扫：闭合轮必须属于有效租约
+    ``RecoveryRecord``（保护重扫起点、晚于本次保护清除、对应真实尝试）授权的轮次，
+    且该轮次自身必须按同轮闭合判据有效完成。旧档缺状态或存在未授权闭合轮时保持
+    ``True``（继续要求保护重扫），绝不推断为已完成。
+    """
+    if not isinstance(grid, PlannedMeasurementGrid) or grid.stage != STAGE_AMPLIFIER:
+        raise ResumeContractError("grid 必须是主功放 PlannedMeasurementGrid")
+    round_items, point_items = _validate_amplifier_round_inputs(rounds, points, grid)
+    attempt_items = tuple(attempts)
+    recovery_items = tuple(recoveries)
+    if protection is None or not protection.triggered or protection.triggered_point is None:
+        return False
+    if protection.blocks_resume:
+        return True
+    target_freq = float(protection.triggered_point.frequency_ghz)
+    if target_freq not in {float(value) for value in grid.frequencies}:
+        return True
+    closed = {float(value) for value in closed_frequencies}
+    if target_freq not in closed:
+        return True
+    triggered_round = int(protection.triggered_round or 0)
+    round_numbers = sorted(
+        {
+            int(item.point.scan_round)
+            for item in point_items
+            if item.is_counted_valid_point
+            and abs(float(item.point.frequency_ghz) - target_freq) <= 1e-9
+        }
+    )
+    if not round_numbers:
+        return True
+    latest_round = round_numbers[-1]
+    round_obj = next(
+        (item for item in round_items if item.scan_round == latest_round), None
+    )
+    if latest_round <= triggered_round or round_obj is None:
+        return True
+    if not round_obj.is_valid_completed or round_obj.protection_triggered:
+        return True
+    if not amplifier_frequency_round_closure_valid(
+        point_items,
+        frequency_ghz=target_freq,
+        scan_round=latest_round,
+        grid=grid,
+        closed=True,
+        protected=False,
+    ):
+        return True
+    attempts_by_id = {item.attempt_id: item for item in attempt_items}
+    for recovery in recovery_items:
+        if not recovery.protection_rescan or recovery.start_position.reason != "protection_rescan":
+            continue
+        if not recovery.explicit_continue or not str(recovery.safety_check_id).strip():
+            continue
+        if protection.cleared_at is not None and recovery.resumed_at < protection.cleared_at:
+            continue
+        start = recovery.start_position
+        if abs(float(start.frequency_ghz) - target_freq) > 1e-9:
+            continue
+        attempt = attempts_by_id.get(recovery.attempt_id)
+        if attempt is None:
+            continue
+        if latest_round < int(start.scan_round):
+            continue
+        if round_obj.started_at < recovery.resumed_at or round_obj.started_at < attempt.started_at:
+            continue
+        if attempt.ended_at is not None and round_obj.started_at > attempt.ended_at:
+            continue
+        return False
+    return True
+
+
+def plan_amplifier_resume(
+    rounds: Iterable[ScanRound],
+    points: Iterable[CommittedPoint],
+    grid: PlannedMeasurementGrid,
+    *,
+    progress_scan_round: int,
+    closed_frequencies: Iterable[float],
+    protection: ProtectionRecord | None = None,
+    attempts: Iterable[AttemptRecord] = (),
+    recoveries: Iterable[RecoveryRecord] = (),
+    allocated_rounds: Iterable[int] = (),
+) -> AmplifierResumePlan:
+    """按主功放唯一公式返回待测频点、下一轮次与保护重扫标记。
+
+    安全门起点推导与 ``AmplifierMeasurementService._plan_resume`` 必须共用本函数：
+    - 保护触发频点仅在授权重扫轮尚未有效闭合时排入首位（``protection_rescan``），
+      已由授权租约闭合后按普通未闭合频点处理，不再因历史保护记录跳错频点；
+    - 其余未闭合频点按冻结计划顺序保留，已闭合频点跳过；
+    - 新轮次晚于库内全部轮次/点事实、当前进度轮、已分配轮次及保护触发轮次/触发点
+      轮次，确保保护重扫新轮不与旧轮混淆。
+    """
+    if not isinstance(grid, PlannedMeasurementGrid) or grid.stage != STAGE_AMPLIFIER:
+        raise ResumeContractError("grid 必须是主功放 PlannedMeasurementGrid")
+    if not tuple(grid.power_points_dbm):
+        raise ResumeContractError("主功放冻结网格缺少计划功率点")
+    round_items, point_items = _validate_amplifier_round_inputs(rounds, points, grid)
+    attempt_items = tuple(attempts)
+    recovery_items = tuple(recoveries)
+    progress_round = _nonnegative_int(progress_scan_round, "progress_scan_round")
+    grid_frequencies = tuple(float(value) for value in grid.frequencies)
+    grid_freq_set = set(grid_frequencies)
+    closed_grid = {
+        float(value)
+        for value in closed_frequencies
+        if float(value) in grid_freq_set
+    }
+    protection_pending = amplifier_protection_rescan_required(
+        round_items,
+        point_items,
+        attempt_items,
+        recovery_items,
+        grid,
+        protection=protection,
+        closed_frequencies=closed_grid,
+    )
+    priority_frequency: float | None = None
+    if protection_pending and protection is not None and protection.triggered_point is not None:
+        target = float(protection.triggered_point.frequency_ghz)
+        if target not in grid_freq_set:
+            raise ResumeContractError("保护触发频点不在冻结计划网格内")
+        priority_frequency = target
+    pending = [value for value in grid_frequencies if value not in closed_grid]
+    if priority_frequency is not None:
+        pending = [
+            value for value in pending if abs(value - priority_frequency) > 1e-9
+        ]
+        pending = [priority_frequency, *pending]
+    observed_rounds = [int(item.scan_round) for item in round_items]
+    observed_rounds.extend(int(item.point.scan_round) for item in point_items)
+    observed_rounds.append(int(progress_round))
+    observed_rounds.extend(int(value) for value in allocated_rounds if value is not None)
+    if protection is not None and protection.triggered:
+        if protection.triggered_round is not None:
+            observed_rounds.append(int(protection.triggered_round))
+        if protection.triggered_point is not None:
+            observed_rounds.append(int(protection.triggered_point.scan_round))
+    next_round = max(observed_rounds, default=0) + 1
+    if next_round > MAX_SCAN_ROUND:
+        raise ResumeContractError("续测扫描轮次已达到可持久化上限")
+    pending_tuple = tuple(pending)
+    return AmplifierResumePlan(
+        pending_frequencies=pending_tuple,
+        next_scan_round=next_round,
+        protection_rescan=priority_frequency is not None,
+        protection_rescan_required=protection_pending,
+        start_frequency_ghz=(
+            pending_tuple[0] if pending_tuple else None
+        ),
     )
 
 
@@ -3161,6 +3343,7 @@ __all__ = [
     "TASK_DELIVERY_TRANSITIONS",
     "TASK_SCOPED_TABLE_RULES",
     "TASK_SCOPED_TABLES",
+    "AmplifierResumePlan",
     "AttemptOutcome",
     "AttemptRecord",
     "CommittedPoint",
@@ -3204,6 +3387,7 @@ __all__ = [
     "amplifier_point_body_valid",
     "amplifier_progress_summary",
     "amplifier_progress_union_points",
+    "amplifier_protection_rescan_required",
     "amplifier_round_valid_power_points",
     "build_stage_task_id",
     "determine_resume_start",
@@ -3213,6 +3397,7 @@ __all__ = [
     "formal_result_schema_for_stage",
     "measurement_type_for_stage",
     "parse_stage_task_id",
+    "plan_amplifier_resume",
     "plan_driver_mapping_resume_rounds",
     "protection_trigger_evidence",
     "resolve_protection_state",

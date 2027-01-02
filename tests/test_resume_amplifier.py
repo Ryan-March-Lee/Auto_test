@@ -3599,5 +3599,221 @@ class AmplifierD1RescanSemanticsTests(unittest.TestCase):
             )
 
 
+class AmplifierD3SharedResumePlanTests(unittest.TestCase):
+    """D3：保护重扫闭合后再中断其他频点时，安全门/服务/计划共用权威起点。"""
+
+    def test_protection_rescan_closed_then_other_frequency_interrupted_shares_ordinary_start(self):
+        from application.resume.management_service import resume_in_active_lease
+        from application.resume.safety_gate import ResumeSafetyGate
+        from domain.resume.models import RecoveryRecord, plan_amplifier_resume
+        from infrastructure.persistence.resume_session_lock import ResumeSessionLease
+
+        inputs = _make_inputs(
+            frequencies=(1.0, 2.0, 3.0),
+            powers=(-20.0, -15.0, -10.0, -5.0),
+            max_input_power_dbm=10.0,
+        )
+        sid = build_stage_task_id(RUN_ID, "amplifier")
+        with tempfile.TemporaryDirectory() as tmp:
+            grid = _planned_grid(sid, inputs)
+            store, sid = _make_store(tmp, grid)
+            with patch(
+                "application.measurements.amplifier_service.plan_amplifier_run_points",
+                return_value=_protection_plans_for(inputs, 1.0, 2),
+            ):
+                p1 = _service(inputs, _Instrument(), store, sid, grid).run()
+            self.assertTrue(p1.get("protection_triggered"))
+            _clear_protection(store, sid)
+
+            token = CancellationToken()
+            inst_partial = _Instrument(
+                on_sample=lambda f, i: (
+                    token.request_stop(reason="D3 在 2.0 中断")
+                    if abs(f - 2.0) <= 1e-9 and i == 1
+                    else None
+                )
+            )
+            with self.assertRaises(MeasurementCancelled):
+                _run_lease_authorized_rescan(
+                    tmp,
+                    store,
+                    sid,
+                    grid,
+                    inputs,
+                    inst_partial,
+                    token=token,
+                )
+
+            summary = store.read_summary(sid)
+            detail = store.load_task(sid)
+            self.assertIn(1.0, {float(value) for value in summary.progress.valid_frequencies})
+            self.assertTrue(
+                summary.protection is not None
+                and summary.protection.triggered
+                and summary.protection.operator_cleared
+            )
+            plan = plan_amplifier_resume(
+                detail.rounds,
+                detail.points,
+                grid,
+                progress_scan_round=summary.progress.scan_round,
+                closed_frequencies=summary.progress.valid_frequencies,
+                protection=summary.protection,
+                attempts=detail.attempts,
+                recoveries=detail.recoveries,
+            )
+            self.assertFalse(plan.protection_rescan_required)
+            self.assertFalse(plan.protection_rescan)
+            self.assertEqual(plan.pending_frequencies, (2.0, 3.0))
+
+            aligned = ResumeSafetyGate._compute_service_aligned_start(
+                sid, "amplifier", store, summary, grid
+            )
+            self.assertIsNotNone(aligned)
+            self.assertEqual(aligned.reason, "unfinished_frequency")
+            self.assertEqual(aligned.frequency_ghz, 2.0)
+            self.assertEqual(aligned.power_dbm, grid.power_points_dbm[0])
+            self.assertEqual(aligned.scan_round, plan.next_scan_round)
+
+            with ResumeSessionLease(Path(tmp), RUN_ID, store) as lease:
+                authorized = resume_in_active_lease(
+                    lease, _safety_check_request(sid), grid=grid
+                )
+                self.assertEqual(authorized.reason, "unfinished_frequency")
+                self.assertEqual(authorized.frequency_ghz, 2.0)
+                self.assertEqual(authorized.scan_round, plan.next_scan_round)
+                attempt = lease.start_attempt(sid)
+                store.save_recovery(
+                    sid,
+                    RecoveryRecord(
+                        stage_task_id=sid,
+                        attempt_id=attempt.attempt_id,
+                        resumed_at=_utc_now(),
+                        start_position=authorized,
+                        explicit_continue=True,
+                        safety_check_id="d3-shared-plan",
+                        protection_rescan=False,
+                    ),
+                )
+                svc_plan = _service(
+                    inputs, _Instrument(), store, sid, grid
+                )._plan_resume()
+                self.assertEqual(
+                    [float(item.ghz) for item in svc_plan.pending_frequencies],
+                    [2.0, 3.0],
+                )
+                self.assertFalse(svc_plan.protection_rescan)
+                lease.close_attempt(sid, kind=InterruptionKind.MANUAL_STOP)
+
+            # 伪造/旧版安全门起点（保护重扫 1.0）与服务实际首测 2.0 不一致：服务拒绝开测。
+            with ResumeSessionLease(Path(tmp), RUN_ID, store) as wrong_lease:
+                wrong_attempt = wrong_lease.start_attempt(sid)
+                store.save_recovery(
+                    sid,
+                    RecoveryRecord(
+                        stage_task_id=sid,
+                        attempt_id=wrong_attempt.attempt_id,
+                        resumed_at=_utc_now(),
+                        start_position=type(aligned)(
+                            stage_task_id=sid,
+                            stage="amplifier",
+                            scan_round=plan.next_scan_round,
+                            path=None,
+                            frequency_ghz=1.0,
+                            power_dbm=grid.power_points_dbm[0],
+                            target_input_dbm=None,
+                            reason="protection_rescan",
+                        ),
+                        explicit_continue=True,
+                        safety_check_id="d3-mismatched-start",
+                        protection_rescan=True,
+                    ),
+                )
+                with self.assertRaises(AmplifierProtectionError) as mismatch:
+                    _service(inputs, _Instrument(), store, sid, grid)._plan_resume()
+                self.assertEqual(mismatch.exception.reason_code, "resume_start_mismatch")
+                wrong_lease.close_attempt(sid, kind=InterruptionKind.MANUAL_STOP)
+
+            facts = ResumeFacts(
+                explicit_user_continue=True,
+                safety_check_passed=True,
+                protection_cleared=True,
+                protection_active=False,
+                protection_triggered_point=summary.protection.triggered_point,
+                resume_start_position=aligned,
+                protection_rescan_required=False,
+            )
+            allowed = evaluate_resume_transition(
+                ResumeLifecycleState.INTERRUPTED,
+                ResumeEvent.CONTINUE,
+                facts,
+                stage_task_id=sid,
+            )
+            self.assertTrue(allowed.allowed)
+            self.assertFalse(allowed.requires_protection_rescan)
+            rejected = evaluate_resume_transition(
+                ResumeLifecycleState.INTERRUPTED,
+                ResumeEvent.CONTINUE,
+                replace(facts, protection_rescan_required=True),
+                stage_task_id=sid,
+            )
+            self.assertFalse(rejected.allowed)
+            self.assertEqual(rejected.reason_code, "protection_rescan_wrong_start")
+
+    def test_unauthorized_closure_of_trigger_frequency_does_not_exempt_protection_rescan(self):
+        from application.resume.safety_gate import ResumeSafetyGate
+        from domain.resume.models import plan_amplifier_resume
+
+        inputs = _make_inputs(
+            frequencies=(1.0, 2.0),
+            powers=(-20.0, -15.0, -10.0, -5.0),
+            max_input_power_dbm=10.0,
+        )
+        sid = build_stage_task_id(RUN_ID, "amplifier")
+        with tempfile.TemporaryDirectory() as tmp:
+            grid = _planned_grid(sid, inputs)
+            store, sid = _make_store(tmp, grid)
+            with patch(
+                "application.measurements.amplifier_service.plan_amplifier_run_points",
+                return_value=_protection_plans_for(inputs, 1.0, 2),
+            ):
+                p1 = _service(inputs, _Instrument(), store, sid, grid).run()
+            self.assertTrue(p1.get("protection_triggered"))
+            protection = store.read_summary(sid).protection
+            assert protection is not None and protection.triggered_round is not None
+            _clear_protection(store, sid)
+            # 非授权直接 commit 闭合触发频点：轮号更大且同轮点完整，也不能豁免重扫。
+            _commit_freq(
+                store,
+                sid,
+                scan_round=int(protection.triggered_round) + 1,
+                frequency=1.0,
+                powers=(-20.0, -15.0, -10.0, -5.0),
+                closed=True,
+            )
+            summary = store.read_summary(sid)
+            detail = store.load_task(sid)
+            plan = plan_amplifier_resume(
+                detail.rounds,
+                detail.points,
+                grid,
+                progress_scan_round=summary.progress.scan_round,
+                closed_frequencies=summary.progress.valid_frequencies,
+                protection=summary.protection,
+                attempts=detail.attempts,
+                recoveries=detail.recoveries,
+            )
+            self.assertTrue(plan.protection_rescan_required)
+            self.assertTrue(plan.protection_rescan)
+            self.assertEqual(plan.pending_frequencies[0], 1.0)
+            aligned = ResumeSafetyGate._compute_service_aligned_start(
+                sid, "amplifier", store, summary, grid
+            )
+            self.assertIsNotNone(aligned)
+            self.assertEqual(aligned.reason, "protection_rescan")
+            self.assertEqual(aligned.frequency_ghz, 1.0)
+            self.assertEqual(aligned.power_dbm, grid.power_points_dbm[0])
+
+
 if __name__ == "__main__":
     unittest.main()

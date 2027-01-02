@@ -98,6 +98,7 @@ from domain.resume.models import (
     StageTaskIdentity,
     TaskDeliveryStatus,
     parse_stage_task_id,
+    plan_amplifier_resume,
     plan_driver_mapping_resume_rounds,
     resolve_protection_state,
 )
@@ -1650,7 +1651,10 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
         protection = summary.protection
         if protection is not None and protection.triggered and protection.operator_cleared:
             triggered = protection.triggered_point
-            if (
+            protection_rescan_required = (
+                aligned_start is None or aligned_start.reason == "protection_rescan"
+            )
+            if protection_rescan_required and (
                 start.reason != "protection_rescan"
                 or triggered is None
                 or start.frequency_ghz != triggered.frequency_ghz
@@ -2159,57 +2163,92 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
             if stage == "amplifier" and grid.power_points_dbm:
                 detail = target_store.load_task(sid)
                 progress = target_store.read_progress(sid)
-                progress_round = int(progress.scan_round)
-                max_known_round = max(
-                    [int(item.scan_round) for item in detail.rounds]
-                    + [int(item.point.scan_round) for item in detail.points]
-                    + [progress_round]
-                    + [0]
-                )
+                delivery_status = getattr(summary, "delivery_status", None)
+                if (
+                    delivery_status is not None
+                    and delivery_status is not TaskDeliveryStatus.MEASURING
+                ):
+                    raise ResumeSafetyGateError(
+                        "主功放存档交付状态不可经测量路径继续，服务不会执行未闭合频点计划",
+                        stage_task_id=sid,
+                        reason_code="resume_start_state_invalid",
+                        blocking_reasons=("resume_start_state_invalid",),
+                    )
                 protection = summary.protection
-                next_round = max_known_round + 1
-                if protection is not None and protection.triggered and protection.operator_cleared:
-                    triggered = protection.triggered_point
-                    if triggered is not None:
-                        next_round = max(
-                            next_round,
-                            int(protection.triggered_round or 0) + 1,
-                            int(triggered.scan_round) + 1,
-                        )
-                        return ResumeStartPosition(
-                            stage_task_id=sid,
-                            stage=stage,
-                            scan_round=next_round,
-                            path=None,
-                            frequency_ghz=float(triggered.frequency_ghz),
-                            power_dbm=float(grid.power_points_dbm[0]),
-                            target_input_dbm=None,
-                            reason="protection_rescan",
-                        )
+                grid_frequency_set = {float(value) for value in grid.frequencies}
+                if (
+                    protection is not None
+                    and protection.triggered
+                    and protection.operator_cleared
+                    and protection.triggered_point is not None
+                    and float(protection.triggered_point.frequency_ghz)
+                    not in grid_frequency_set
+                ):
+                    raise ResumeSafetyGateError(
+                        "保护触发频点不在冻结计划网格内，无法安全推导保护重扫起点",
+                        stage_task_id=sid,
+                        reason_code="protection_rescan_wrong_start",
+                        blocking_reasons=("protection_rescan_wrong_start",),
+                    )
                 closed_progress = {
                     float(value)
                     for value in progress.valid_frequencies
-                    if float(value) in {float(f) for f in grid.frequencies}
+                    if float(value) in grid_frequency_set
                 }
-                pending = [
-                    float(freq) for freq in grid.frequencies if float(freq) not in closed_progress
-                ]
-                if not pending:
+                plan = plan_amplifier_resume(
+                    detail.rounds,
+                    detail.points,
+                    grid,
+                    progress_scan_round=int(progress.scan_round),
+                    closed_frequencies=closed_progress,
+                    protection=protection,
+                    attempts=detail.attempts,
+                    recoveries=detail.recoveries,
+                )
+                if not plan.pending_frequencies:
                     raise ResumeSafetyGateError(
                         "主功放计划频点已闭合，不得经测量继续路径重扫；仅允许正式发布/仅发布恢复",
                         stage_task_id=sid,
                         reason_code="resume_measurement_complete",
                         blocking_reasons=("resume_measurement_complete",),
                     )
+                start_frequency = float(plan.pending_frequencies[0])
+                if plan.protection_rescan:
+                    triggered = protection.triggered_point if protection is not None else None
+                    if (
+                        protection is None
+                        or triggered is None
+                        or protection.triggered_round is None
+                    ):
+                        raise ResumeSafetyGateError(
+                            "保护记录缺少触发点或触发轮次，无法安全推导保护重扫起点",
+                            stage_task_id=sid,
+                            reason_code="protection_record_invalid",
+                            blocking_reasons=("protection_record_invalid",),
+                        )
+                    if (
+                        abs(start_frequency - float(triggered.frequency_ghz)) > 1e-9
+                        or int(plan.next_scan_round) <= int(protection.triggered_round)
+                        or int(plan.next_scan_round) <= int(triggered.scan_round)
+                    ):
+                        raise ResumeSafetyGateError(
+                            "保护重扫起点与服务实际下一首测频点/轮次不一致，拒绝继续并保留存档",
+                            stage_task_id=sid,
+                            reason_code="protection_rescan_wrong_start",
+                            blocking_reasons=("protection_rescan_wrong_start",),
+                        )
+                    reason = "protection_rescan"
+                else:
+                    reason = "unfinished_frequency"
                 return ResumeStartPosition(
                     stage_task_id=sid,
                     stage=stage,
-                    scan_round=next_round,
+                    scan_round=int(plan.next_scan_round),
                     path=None,
-                    frequency_ghz=pending[0],
+                    frequency_ghz=start_frequency,
                     power_dbm=float(grid.power_points_dbm[0]),
                     target_input_dbm=None,
-                    reason="unfinished_frequency",
+                    reason=reason,
                 )
         except ResumeSafetyGateError:
             raise

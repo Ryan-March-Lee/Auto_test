@@ -75,6 +75,7 @@ from application.run_service import (
 from domain.run.models import HARDWARE_CONFIG_INPUT_PATH, MANIFEST_FILENAME, StageStatus, utc_now_iso
 from domain.resume.models import (
     PROTECTION_STATE_ACTIVE,
+    STAGE_AMPLIFIER,
     AttemptRecord,
     PlannedMeasurementGrid,
     ProgressSnapshot,
@@ -89,6 +90,7 @@ from domain.resume.models import (
     formal_result_schema_for_stage,
     measurement_type_for_stage,
     parse_stage_task_id,
+    plan_amplifier_resume,
     resolve_protection_state,
 )
 
@@ -287,7 +289,51 @@ def resume_in_active_lease(
         else 0
     )
     next_round = max(summary.progress.scan_round + 1, triggered_next)
+    protection_rescan_required = True
+    amplifier_plan = None
+    if _stage == STAGE_AMPLIFIER and grid is not None:
+        if resume_detail is None and callable(getattr(store, "load_task", None)):
+            # 直接服务/协调器调用可能未携带明细：按同一租约 store 读取权威持久事实，
+            # 不能退回默认 True 误把已完成保护重扫当成仍需保护起点。
+            resume_detail = store.load_task(stage_task_id)
+        if resume_detail is not None:
+            try:
+                grid_frequencies = {float(value) for value in grid.frequencies}
+                amplifier_plan = plan_amplifier_resume(
+                    getattr(resume_detail, "rounds", ()),
+                    getattr(resume_detail, "points", ()),
+                    grid,
+                    progress_scan_round=int(summary.progress.scan_round),
+                    closed_frequencies={
+                        float(value)
+                        for value in summary.progress.valid_frequencies
+                        if float(value) in grid_frequencies
+                    },
+                    protection=protection,
+                    attempts=getattr(resume_detail, "attempts", ()),
+                    recoveries=getattr(resume_detail, "recoveries", ()),
+                )
+            except ResumeContractError as error:
+                raise ResumeManagementError(
+                    str(error), reason_code="resume_start_invalid"
+                ) from error
+            protection_rescan_required = amplifier_plan.protection_rescan_required
     start_position = resume_start
+    if start_position is None and amplifier_plan is not None and amplifier_plan.pending_frequencies:
+        start_position = ResumeStartPosition(
+            stage_task_id=stage_task_id,
+            stage=STAGE_AMPLIFIER,
+            scan_round=int(amplifier_plan.next_scan_round),
+            path=None,
+            frequency_ghz=float(amplifier_plan.pending_frequencies[0]),
+            power_dbm=float(grid.power_points_dbm[0]),
+            target_input_dbm=None,
+            reason=(
+                "protection_rescan"
+                if amplifier_plan.protection_rescan
+                else "unfinished_frequency"
+            ),
+        )
     if start_position is None and grid is not None:
         try:
             start_position = determine_resume_start(
@@ -323,6 +369,7 @@ def resume_in_active_lease(
             else None
         ),
         resume_start_position=start_position,
+        protection_rescan_required=protection_rescan_required,
     )
     decision = evaluate_resume_transition(
         summary.resume_state,

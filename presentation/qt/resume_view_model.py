@@ -59,6 +59,7 @@ from domain.resume.models import (
     LogicalPointIdentity,
     PlannedMeasurementGrid,
     ProgressSnapshot,
+    ProtectionRecord,
     RecoveryPosition,
     RecoveryRecord,
     ResumeContractError,
@@ -72,6 +73,7 @@ from domain.resume.models import (
     determine_resume_start,
     parse_stage_task_id,
     build_stage_task_id,
+    plan_amplifier_resume,
     select_driver_mapping_formal_rounds,
     select_amplifier_progress_rounds,
 )
@@ -655,42 +657,39 @@ def compute_next_start_position(
                 for freq in markers.completed_frequencies
                 if float(freq) in grid_freq_set
             )
-            pending = [
-                float(freq)
-                for freq in resolved_grid.frequencies
-                if float(freq) not in closed
-            ]
-            if protection is not None and protection.triggered and protection.operator_cleared:
-                trig = protection.triggered_point
-                if trig is None:
-                    return None
-                freq_val = float(trig.frequency_ghz)
-                next_round = max(
-                    next_round,
-                    int(protection.triggered_round or 0) + 1,
-                    int(trig.scan_round) + 1,
-                )
-                return ResumeStartPosition(
-                    stage_task_id=stage_task_id,
-                    stage=stage,
-                    scan_round=next_round,
-                    path=None,
-                    frequency_ghz=freq_val,
-                    power_dbm=float(resolved_grid.power_points_dbm[0]),
-                    target_input_dbm=None,
-                    reason="protection_rescan",
-                )
-            if not pending:
+            if (
+                protection is not None
+                and protection.triggered
+                and protection.triggered_point is None
+            ):
+                return None
+            # 与安全门/服务共用同一权威续测计划：只有授权租约重扫轮有效闭合的触发
+            # 频点才不再优先重扫；未授权闭合、旧轮或保护未清除仍按保护重扫/阻断处理。
+            plan = plan_amplifier_resume(
+                detail.rounds,
+                detail.points,
+                resolved_grid,
+                progress_scan_round=int(summary.progress.scan_round),
+                closed_frequencies=closed,
+                protection=protection,
+                attempts=detail.attempts,
+                recoveries=detail.recoveries,
+            )
+            if not plan.pending_frequencies:
                 return None
             return ResumeStartPosition(
                 stage_task_id=stage_task_id,
                 stage=stage,
-                scan_round=next_round,
+                scan_round=int(plan.next_scan_round),
                 path=None,
-                frequency_ghz=pending[0],
+                frequency_ghz=float(plan.pending_frequencies[0]),
                 power_dbm=float(resolved_grid.power_points_dbm[0]),
                 target_input_dbm=None,
-                reason="unfinished_frequency",
+                reason=(
+                    "protection_rescan"
+                    if plan.protection_rescan
+                    else "unfinished_frequency"
+                ),
             )
         return determine_resume_start(
             stage_task_id,
@@ -2854,7 +2853,9 @@ __all__ = [
     "InterruptionRecord",
     "LogicalPointIdentity",
     "ProgressSnapshot",
+    "ProtectionRecord",
     "RecoveryPosition",
+    "ResumeStartPosition",
     "ScanRound",
     "ScanRoundStatus",
     "StageTaskIdentity",

@@ -19,6 +19,7 @@ from application.configuration_service import load_for_run
 from application.archival_service import ResultArchivalService
 from application.errors import AutoTestError, ConfigurationError, FailureRecord
 from application.ports.run_repository import RunRepositoryError
+from application.ports.terminal_accounting import CleanupState
 from application.ports.config_repository import ConfigurationRepository
 from application.ports.measurement_session import (
     CleanupRecord,
@@ -1834,9 +1835,25 @@ def create_amplifier_measurement(
     )
     owned_port = callbacks.get("measurement_port") is None
     try:
-        paths = callbacks.get("paths") or DEFAULT_PATHS
+        mock_scope = (
+            _controlled_mock_scope_for_run(prepared_run, callbacks.get("paths"))
+            if enable_resume_archive
+            else None
+        )
+        paths = mock_scope or callbacks.get("paths") or DEFAULT_PATHS
         repository = callbacks.get("result_repository") or FileMeasurementResultRepository(paths=paths)
         input_reader = callbacks.get("input_reader") or _input_reader_for(repository)
+        if mock_scope is not None:
+            _ensure_run_snapshots_are_intact(prepared_run)
+            _load_mock_frozen_readings_for_run(
+                prepared_run.run_repository,
+                prepared_run.context.run_id,
+                paths=mock_scope,
+                expected_frequencies_ghz=tuple(
+                    float(value)
+                    for value in prepared_run.configuration.test_plan.frequencies
+                ),
+            )
         # 在连接仪器前校验本次运行实际需要的校准输入：主功放始终需要线损，仅在
         # 驱动模式启用时才需要驱动映射。显式路径按阶段结果仓库校验并核对选择时摘要；
         # 省略必需路径时直接失败。结构无效或配置漂移都在打开仪器或执行任何 RF
@@ -1858,7 +1875,29 @@ def create_amplifier_measurement(
         )
         resume_options = None
         request_overrides: dict[str, Any] = {}
-        if (
+        if mock_scope is not None:
+            # 受控持久 Mock 根启用主功放断点存档：与线损同一受控根/冻结读数校验，
+            # 只使用调用方注入的仿真端口，绝不打开真实仪器或正式结果目录。
+            resume_options = _prepare_resume_options(
+                prepared_run,
+                mock_scope,
+                "amplifier",
+                cable_loss_path=cable_loss_path,
+                session_ownership=callbacks.get("session_ownership"),
+            )
+            callbacks["paths"] = mock_scope
+            callbacks.update(
+                run_id=prepared_run.context.run_id,
+                run_directory=prepared_run.run_directory,
+            )
+            callbacks["owns_measurement_port"] = False
+            callbacks.setdefault(
+                "result_repository", FileMeasurementResultRepository(paths=mock_scope)
+            )
+            callbacks.setdefault("event_sink", _CallbackEventSink(callbacks))
+            request_overrides["stage_recorder"] = resume_options["stage_recorder"]
+            request_overrides["archival_service"] = resume_options["archival_service"]
+        elif (
             enable_resume_archive
             and isinstance(prepared_run, PreparedRun)
             and not _is_simulated_prepared_run(prepared_run, paths)
@@ -1874,7 +1913,8 @@ def create_amplifier_measurement(
             request_overrides["archival_service"] = resume_options["archival_service"]
         if owned_port:
             callbacks["measurement_port"] = connect_instruments(prepared_run)
-        callbacks["owns_measurement_port"] = owned_port
+        if mock_scope is None:
+            callbacks["owns_measurement_port"] = owned_port
         callbacks["result_repository"] = repository
         callbacks["input_reader"] = input_reader
         callbacks.setdefault("event_sink", _CallbackEventSink(callbacks))
@@ -2790,12 +2830,56 @@ class _ProductionResumeSafetyGate(ResumeSafetyGate):
             report=self._b6_safety_report(sid, reason),
         )
 
+    def _assert_cleanup_confirmed(self, run_id: str, sid: str) -> None:
+        """上次停机清理未确认（未知/失败）时拒绝续测，保留存档与零仪器动作。
+
+        清理生命周期由 ``FileCleanupEvents`` 在运行锁内持久化；只有最近一次针对该
+        run/stage 的清理结果明确 ``succeeded`` 才允许继续。没有清理事件的旧档/直接
+        门测试保持兼容，不推断出失败；事件损坏或读取失败一律 fail-closed。
+        """
+        repository = self.run_repository
+        root = getattr(repository, "root", None)
+        if root is None:
+            return
+        try:
+            lifecycles = FileCleanupEvents(Path(root)).list_cleanup(
+                run_id=run_id, stage=parse_stage_task_id(sid)[1]
+            )
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            raise ResumeSafetyGateError(
+                f"清理状态事实不可核对，拒绝续测并保留存档: {error}",
+                stage_task_id=sid,
+                reason_code="cleanup_state_unreadable",
+                blocking_reasons=("cleanup_state_unreadable",),
+            ) from error
+        if not lifecycles:
+            return
+        latest = max(
+            lifecycles,
+            key=lambda item: (
+                item.events[-1].created_at,
+                item.events[0].created_at,
+                item.operation_id,
+            ),
+        )
+        if latest.cleanup.state is not CleanupState.SUCCEEDED:
+            state_value = getattr(latest.cleanup.state, "value", latest.cleanup.state)
+            raise ResumeSafetyGateError(
+                "上次停机清理尚未确认完成（"
+                f"{state_value}），拒绝续测并保留存档；请先完成清理并确认资源释放",
+                stage_task_id=sid,
+                reason_code="cleanup_incomplete",
+                blocking_reasons=("cleanup_incomplete",),
+            )
+
     def _require_mock_stage_task(self, run_id: str, sid: str) -> None:
         """Mock 模式显式继续前核对受控根、身份、冻结读数与阶段范围（零租约零写）。"""
         _run_id, stage = parse_stage_task_id(sid)
-        if stage != "cable_loss":
+        if stage not in ("cable_loss", "amplifier"):
             raise ResumeSafetyGateError(
-                f"Mock 模式当前只交付线损续测，拒绝阶段 {stage!r} 的续测请求",
+                f"Mock 模式当前只交付线损与主功放续测，拒绝阶段 {stage!r} 的续测请求",
                 stage_task_id=sid,
                 reason_code="mock_stage_not_resumable",
                 blocking_reasons=("mock_stage_not_resumable",),
@@ -2888,6 +2972,7 @@ class _ProductionResumeSafetyGate(ResumeSafetyGate):
                 sid = opts.stage_task_id
                 run_id, _stage = parse_stage_task_id(sid)
                 self._mock_mode_check(run_id, sid)
+                self._assert_cleanup_confirmed(run_id, sid)
         if owner is not None and kwargs.get("lease") is None:
             opts = self._coerce_options(
                 request,
@@ -2908,6 +2993,7 @@ class _ProductionResumeSafetyGate(ResumeSafetyGate):
                 sid = opts.stage_task_id
                 run_id, _stage = parse_stage_task_id(sid)
                 self._reject_simulated_stage_task(run_id, sid)
+                self._assert_cleanup_confirmed(run_id, sid)
                 ro_store = open_resume_store(
                     self.run_repository, run_id, read_only=True, create_schema=False
                 )
@@ -2963,16 +3049,17 @@ class _ProductionResumeSafetyGate(ResumeSafetyGate):
         cancel_token = kwargs.get("cancellation_token")
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
+        sid = opts.stage_task_id
+        run_id, _stage = parse_stage_task_id(sid)
+        if getattr(opts, "config_action", None) != "new_task":
+            self._assert_cleanup_confirmed(run_id, sid)
         if self._mock_mode:
-            run_id, _stage = parse_stage_task_id(opts.stage_task_id)
-            self._reject_simulated_stage_task(run_id, opts.stage_task_id)
+            self._reject_simulated_stage_task(run_id, sid)
         owner = self._recovery_owner
         config_action = getattr(opts, "config_action", None)
         if owner is None or config_action == "new_task":
             return super()._continue_held(lease, opts, **kwargs)
 
-        sid = opts.stage_task_id
-        run_id, _stage = parse_stage_task_id(sid)
         self._reject_simulated_stage_task(run_id, sid)
         self._require_live_lease(lease, run_id)
         target_store = lease.store
@@ -4970,7 +5057,7 @@ class ProductionResumeServices:
         repair: bool = False,
     ) -> ResumeRecoveryOutcome:
         run_id, stage = parse_stage_task_id(stage_task_id)
-        if self.mode == "mock" and stage != "cable_loss":
+        if self.mode == "mock" and stage not in ("cable_loss", "amplifier"):
             return self._simulation_refused_outcome(
                 entry, stage_task_id, "mock_stage_not_resumable"
             )
@@ -5081,7 +5168,7 @@ class ProductionResumeServices:
             opts = replace(opts, path2_confirmed=bool(path2_confirmed))
         sid = opts.stage_task_id
         run_id, stage = parse_stage_task_id(sid)
-        if self.mode == "mock" and stage != "cable_loss":
+        if self.mode == "mock" and stage not in ("cable_loss", "amplifier"):
             return self._simulation_refused_outcome(
                 "explicit_continue", sid, "mock_stage_not_resumable"
             )

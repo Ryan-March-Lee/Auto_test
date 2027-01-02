@@ -565,6 +565,664 @@ def _a1_mock_commit_crash_child(root_str: str, mode: str, info_path_str: str) ->
     os._exit(99)
 
 
+def _d3_mock_copy_amplifier_calibration(paths: Any) -> tuple[Path, Path]:
+    """把打包 Mock 线损/驱动映射结果复制到隔离持久根；只读源，不触碰仓库存档。"""
+    p = paths.simulation_resume_paths
+    p.cable_loss_results_dir.mkdir(parents=True, exist_ok=True)
+    p.driver_mapping_results_dir.mkdir(parents=True, exist_ok=True)
+    cl = p.cable_loss_results_dir / "20261117T060245Z_9b2e7d10.json"
+    dm = p.driver_mapping_results_dir / "20261117T060600Z_5c1d9e42.json"
+    shutil.copy2(
+        ROOT / "mock_data" / "cable_loss" / "20261117T060245Z_9b2e7d10.json",
+        cl,
+    )
+    shutil.copy2(
+        ROOT / "mock_data" / "driver_mapping" / "20261117T060600Z_5c1d9e42.json",
+        dm,
+    )
+    return cl, dm
+
+
+def _d3_mock_amplifier_plans(assembly: Any, paths: Any):
+    """由冻结 Mock 配置/校准计算真实主功放计划网格与逐频点首计划点。"""
+    from app.gui_runtime import _input_reader_for, _preflight_amplifier_inputs
+    from application.dto import AmplifierMeasurementInputs
+    from application.measurements.amplifier_scan_plan import (
+        plan_amplifier_run_points,
+        planned_amplifier_grid,
+    )
+    from application.measurements.driver_target_grid import require_driver_target_grid
+    from domain.measurement.values import CableLossTable
+    from infrastructure.persistence.result_repository import (
+        FileMeasurementResultRepository,
+    )
+
+    cl, dm = _d3_mock_copy_amplifier_calibration(paths)
+    p = paths.simulation_resume_paths
+    reader = _input_reader_for(FileMeasurementResultRepository(paths=p))
+    cal = _preflight_amplifier_inputs(
+        assembly.prepared_run,
+        reader,
+        p,
+        cable_loss_path=cl,
+        driver_mapping_path=dm,
+    )
+    inputs = AmplifierMeasurementInputs.from_run_configuration(
+        assembly.prepared_run.configuration
+    )
+    run_id = assembly.prepared_run.run_id
+    grid = planned_amplifier_grid(inputs, f"{run_id}:amplifier")
+    targets = require_driver_target_grid(inputs, cal.driver_mapping)
+    plans = plan_amplifier_run_points(
+        inputs,
+        loss_table=CableLossTable.from_mapping(
+            cal.loss_data["cable_losses"], source="线损输入"
+        ),
+        driver_targets=targets,
+    )
+    return cl, dm, plans, grid
+
+
+def _d3_plan_for_frequency(plans: Any, frequency: float):
+    for key, points in plans.items():
+        if abs(float(key.ghz) - float(frequency)) <= 1e-9:
+            return tuple(points)
+    raise AssertionError(f"冻结计划缺少频点 {frequency}")
+
+
+def _d3_mock_amp_initial_failure_child(
+    root_str: str, info_path_str: str, mode: str
+) -> None:
+    """子进程：隔离 Mock 主功放发生普通读数故障（可叠加清理失败），收尾后退出。"""
+    from app.gui_runtime import create_amplifier_measurement, open_resume_store
+    from application.dto.measurement_results import MeasurementType
+    from application.errors import MeasurementError
+    from infrastructure.filesystem.paths import PathService
+    from infrastructure.persistence.cleanup_events import FileCleanupEvents
+    from instrument.simulation_port import SimulationRunPort
+    from presentation.qt.simulated_run import SimulatedRunContext
+
+    paths = PathService(Path(root_str))
+    factories, assembly = _a1_mock_assembly(paths)
+    cl, dm, plans, grid = _d3_mock_amplifier_plans(assembly, paths)
+    context = SimulatedRunContext.from_assembly(
+        assembly, port_factory=factories.simulation_port
+    )
+    context.port.activate(MeasurementType.AMPLIFIER)
+    original_read = context.port.measure_power_with_average
+    state: dict[str, Any] = {"reads": 0, "per_freq": {}, "failed": None}
+
+    def failing_read():
+        frequency = float(context.port._frequency_ghz)
+        power = float(context.port._power_dbm)
+        count = state["per_freq"].get(frequency, 0) + 1
+        state["per_freq"][frequency] = count
+        state["reads"] += 1
+        if abs(frequency - 1.1) <= 1e-9 and count == 3:
+            state["failed"] = (frequency, power)
+            raise MeasurementError("D3 注入普通读数故障")
+        return original_read()
+
+    context.port.measure_power_with_average = failing_read
+    cleanup_fail = mode == "cleanup_fail"
+    original_power_off = SimulationRunPort.power_off_main_amplifier
+    original_power_off_sequence = SimulationRunPort.power_off_sequence
+    if cleanup_fail:
+        def failing_power_off(self, *, timeout_s: float = 10.0):
+            raise RuntimeError("D3 注入主功放清理失败")
+
+        def failing_power_off_sequence(self):
+            raise RuntimeError("D3 注入主功放清理失败")
+
+        SimulationRunPort.power_off_main_amplifier = failing_power_off
+        SimulationRunPort.power_off_sequence = failing_power_off_sequence
+    caught = None
+    try:
+        uc = create_amplifier_measurement(
+            prepared_run=assembly.prepared_run,
+            enable_resume_archive=True,
+            paths=paths,
+            measurement_port=context.port,
+            cable_loss_path=cl,
+            driver_mapping_path=dm,
+            sleep_fn=lambda _s: None,
+        )
+        try:
+            uc.measure_all_frequencies()
+        except Exception as error:
+            caught = f"{type(error).__name__}: {error}"
+    finally:
+        SimulationRunPort.power_off_main_amplifier = original_power_off
+        SimulationRunPort.power_off_sequence = original_power_off_sequence
+        close_errors = context.port.close_all()
+    if caught is None:
+        raise AssertionError("预期普通读数故障未被抛出")
+    if close_errors:
+        raise AssertionError(f"端口关闭返回错误: {close_errors}")
+    if not context.port.closed:
+        raise AssertionError("故障收尾后仿真端口仍未关闭")
+    run_id = assembly.prepared_run.run_id
+    sid = f"{run_id}:amplifier"
+    store = open_resume_store(
+        assembly.run_repository, run_id, read_only=True, create_schema=False
+    )
+    summary = store.read_summary(sid)
+    detail = store.load_task(sid)
+    failed_frequency, failed_power = state["failed"]
+    expected_points = _d3_plan_for_frequency(plans, failed_frequency)
+    failed_points = [
+        item
+        for item in detail.points
+        if abs(float(item.point.frequency_ghz) - failed_frequency) <= 1e-9
+    ]
+    info = {
+        "run_id": run_id,
+        "sid": sid,
+        "failure_frequency": failed_frequency,
+        "failure_power_dbm": failed_power,
+        "failure_read_count": state["reads"],
+        "failed_read_index": 3,
+        "expected_first_source": {
+            f"{float(key.ghz):.6f}": float(points[0].source_power.dbm)
+            for key, points in plans.items()
+        },
+        "expected_first_target": float(grid.power_points_dbm[0]),
+        "grid_frequencies": [float(value) for value in grid.frequencies],
+        "expected_failed_freq_first_powers": [
+            float(point.source_power.dbm) for point in expected_points[:3]
+        ],
+        "valid_frequencies_after_fail": [
+            float(value) for value in summary.progress.valid_frequencies
+        ],
+        "committed_after_fail": int(summary.progress.committed_valid_points),
+        "points_after_fail": len(detail.points),
+        "failed_freq_point_count": len(failed_points),
+        "failed_freq_committed_powers": sorted(
+            float(item.values["sg_power_dbm"]) for item in failed_points
+        ),
+        "attempts_after_fail": [
+            [
+                item.attempt_id,
+                item.outcome.value,
+                item.interruption.kind.value
+                if item.interruption is not None and item.interruption.kind is not None
+                else None,
+            ]
+            for item in detail.attempts
+        ],
+        "rounds_after_fail": [
+            [
+                item.scan_round,
+                item.status.value,
+                bool(item.protection_triggered),
+            ]
+            for item in detail.rounds
+        ],
+        "failed_freq_rounds_after_fail": sorted(
+            {
+                int(item.point.scan_round)
+                for item in failed_points
+            }
+        ),
+        "max_round_after_fail": max(item.scan_round for item in detail.rounds),
+        "cleanup_states": [
+            lifecycle.cleanup.state.value
+            for lifecycle in FileCleanupEvents(
+                assembly.run_repository.root
+            ).list_cleanup(run_id=run_id, stage="amplifier")
+        ],
+    }
+    Path(info_path_str).write_text(
+        json.dumps(info, ensure_ascii=False, sort_keys=True, default=str),
+        encoding="utf-8",
+    )
+
+
+def _d3_mock_amp_protection_trigger_child(
+    root_str: str, info_path_str: str
+) -> None:
+    """子进程：Mock 主功放首轮在 1.0 GHz 触发保护并退出，保留活动保护事实。"""
+    from app.gui_runtime import create_amplifier_measurement, open_resume_store
+    from application.dto.measurement_results import MeasurementType
+    from application.measurements.amplifier_service import (
+        AmplifierProtectionError,
+    )
+    from domain.measurement.values import PowerDbm
+    from infrastructure.filesystem.paths import PathService
+    from presentation.qt.simulated_run import SimulatedRunContext
+    import application.measurements.amplifier_service as amplifier_service
+
+    paths = PathService(Path(root_str))
+    factories, assembly = _a1_mock_assembly(paths)
+    cl, dm, plans, grid = _d3_mock_amplifier_plans(assembly, paths)
+    custom = {}
+    for key, points in plans.items():
+        mutated = []
+        for index, point in enumerate(points):
+            if abs(float(key.ghz) - 1.0) <= 1e-9 and index == 2:
+                mutated.append(point._replace(driver_output_power=PowerDbm(50.0)))
+            else:
+                mutated.append(point)
+        custom[key] = tuple(mutated)
+    context = SimulatedRunContext.from_assembly(
+        assembly, port_factory=factories.simulation_port
+    )
+    context.port.activate(MeasurementType.AMPLIFIER)
+    original_plan = amplifier_service.plan_amplifier_run_points
+    amplifier_service.plan_amplifier_run_points = lambda *args, **kwargs: custom
+    caught = None
+    try:
+        uc = create_amplifier_measurement(
+            prepared_run=assembly.prepared_run,
+            enable_resume_archive=True,
+            paths=paths,
+            measurement_port=context.port,
+            cable_loss_path=cl,
+            driver_mapping_path=dm,
+            sleep_fn=lambda _s: None,
+        )
+        try:
+            uc.measure_all_frequencies()
+        except AmplifierProtectionError as error:
+            caught = str(error)
+    finally:
+        amplifier_service.plan_amplifier_run_points = original_plan
+        close_errors = context.port.close_all()
+    if caught is None:
+        raise AssertionError("预期主功放保护未触发")
+    if close_errors or not context.port.closed:
+        raise AssertionError(f"保护后端口收尾未完成: {close_errors}")
+    run_id = assembly.prepared_run.run_id
+    sid = f"{run_id}:amplifier"
+    store = open_resume_store(
+        assembly.run_repository, run_id, read_only=True, create_schema=False
+    )
+    summary = store.read_summary(sid)
+    detail = store.load_task(sid)
+    protection = summary.protection
+    if protection is None or not protection.triggered:
+        raise AssertionError("保护事实未持久化")
+    info = {
+        "run_id": run_id,
+        "sid": sid,
+        "expected_first_source": {
+            f"{float(key.ghz):.6f}": float(points[0].source_power.dbm)
+            for key, points in plans.items()
+        },
+        "expected_first_target": float(grid.power_points_dbm[0]),
+        "grid_frequencies": [float(value) for value in grid.frequencies],
+        "triggered_frequency_ghz": float(protection.triggered_point.frequency_ghz),
+        "triggered_round": int(protection.triggered_round),
+        "triggered_point_power_dbm": float(protection.triggered_point.power_dbm),
+        "points_after_protection": len(detail.points),
+        "rounds_after_protection": [
+            [item.scan_round, item.status.value, bool(item.protection_triggered)]
+            for item in detail.rounds
+        ],
+    }
+    Path(info_path_str).write_text(
+        json.dumps(info, ensure_ascii=False, sort_keys=True, default=str),
+        encoding="utf-8",
+    )
+
+
+def _d3_mock_amp_protection_rescan_fail_child(
+    root_str: str,
+    info_path_str: str,
+    reads_log_str: str,
+    rescan_info_str: str,
+) -> None:
+    """子进程：清除保护后经真实安全门重扫闭合 1.0，再在 1.1 首读注入普通故障。"""
+    from app.gui_runtime import ProductionResumeServices, open_resume_store
+    from application.errors import MeasurementError
+    from domain.resume.models import ProtectionRecord
+    from infrastructure.filesystem.paths import PathService
+    from infrastructure.persistence.cleanup_events import FileCleanupEvents
+    from infrastructure.persistence.run_repository import RunRepository
+    from instrument.simulation_port import SimulationRunPort
+
+    info = json.loads(Path(info_path_str).read_text(encoding="utf-8"))
+    run_id = str(info["run_id"])
+    sid = str(info["sid"])
+    paths = PathService(Path(root_str))
+    repo = RunRepository(root=paths.simulation_resume_runs_root)
+    store = open_resume_store(repo, run_id, read_only=False, create_schema=False)
+    protection = store.read_summary(sid).protection
+    if protection is None or not protection.triggered:
+        raise AssertionError("缺少保护触发事实，无法清除")
+    store.save_protection(
+        sid,
+        ProtectionRecord(
+            stage_task_id=sid,
+            triggered=True,
+            active=False,
+            operator_cleared=True,
+            trigger_reason=protection.trigger_reason,
+            triggered_round=protection.triggered_round,
+            triggered_point=protection.triggered_point,
+            cleared_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        ),
+    )
+    reads_log = Path(reads_log_str)
+    original_read = SimulationRunPort.measure_power_with_average
+    original_close = SimulationRunPort.close_all
+    state: dict[str, Any] = {"reads": 0, "closed": 0, "failed_at": None}
+
+    def log_event(event: str, **payload: Any) -> None:
+        with reads_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {"event": event, **payload},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    default=str,
+                )
+                + "\n"
+            )
+
+    def failing_read(self):
+        frequency = float(self._frequency_ghz)
+        power = float(self._power_dbm)
+        state["reads"] += 1
+        log_event(
+            "read",
+            index=state["reads"],
+            frequency_ghz=frequency,
+            power_dbm=power,
+        )
+        if abs(frequency - 1.1) <= 1e-9:
+            state["failed_at"] = (frequency, power)
+            raise MeasurementError("D3 注入重扫后另一频点普通读数故障")
+        return original_read(self)
+
+    def logged_close(self, *args: Any, **kwargs: Any):
+        errors = original_close(self, *args, **kwargs)
+        state["closed"] += 1
+        log_event(
+            "close_all",
+            closed=bool(getattr(self, "closed", False)),
+            errors=[str(item) for item in (errors or ())],
+        )
+        return errors
+
+    services = ProductionResumeServices(
+        runs_root=repo.root,
+        run_repository=repo,
+        paths=paths.simulation_resume_paths,
+        simulation_resume_paths=paths.simulation_resume_paths,
+        mode="mock",
+    )
+    SimulationRunPort.measure_power_with_average = failing_read
+    SimulationRunPort.close_all = logged_close
+    caught = None
+    try:
+        try:
+            services.explicit_continue_recover(
+                _safety_request(
+                    sid, path2_confirmed=True, config_action="restore_frozen"
+                ),
+                path2_confirmed=True,
+                sleep_fn=lambda _s: None,
+                ledger_sink=lambda _row: None,
+            )
+        except MeasurementError as error:
+            caught = str(error)
+    finally:
+        SimulationRunPort.measure_power_with_average = original_read
+        SimulationRunPort.close_all = original_close
+    if caught is None:
+        raise AssertionError("预期重扫后普通读数故障未被抛出")
+    summary = store.read_summary(sid)
+    detail = store.load_task(sid)
+    last_recovery = detail.recoveries[-1] if detail.recoveries else None
+    rescan_info = {
+        "exception": caught,
+        "failed_at": list(state["failed_at"]) if state["failed_at"] else None,
+        "read_count": state["reads"],
+        "close_count": state["closed"],
+        "valid_frequencies_after_fail": [
+            float(value) for value in summary.progress.valid_frequencies
+        ],
+        "committed_after_fail": int(summary.progress.committed_valid_points),
+        "points_after_fail": len(detail.points),
+        "points_at_1_1": len(
+            [
+                item
+                for item in detail.points
+                if abs(float(item.point.frequency_ghz) - 1.1) <= 1e-9
+            ]
+        ),
+        "max_round_after_fail": max(item.scan_round for item in detail.rounds),
+        "attempts_after_fail": [
+            [
+                item.attempt_id,
+                item.outcome.value,
+                item.interruption.kind.value
+                if item.interruption is not None and item.interruption.kind is not None
+                else None,
+            ]
+            for item in detail.attempts
+        ],
+        "rounds_after_fail": [
+            [item.scan_round, item.status.value, bool(item.protection_triggered)]
+            for item in detail.rounds
+        ],
+        "last_recovery": (
+            {
+                "reason": last_recovery.start_position.reason,
+                "frequency_ghz": float(last_recovery.start_position.frequency_ghz),
+                "power_dbm": float(last_recovery.start_position.power_dbm),
+                "scan_round": int(last_recovery.start_position.scan_round),
+                "protection_rescan": bool(last_recovery.protection_rescan),
+            }
+            if last_recovery is not None
+            else None
+        ),
+        "cleanup_states": [
+            lifecycle.cleanup.state.value
+            for lifecycle in FileCleanupEvents(repo.root).list_cleanup(
+                run_id=run_id, stage="amplifier"
+            )
+        ],
+        "protection_cleared": bool(
+            summary.protection is not None
+            and summary.protection.operator_cleared
+            and not summary.protection.active
+        ),
+    }
+    Path(rescan_info_str).write_text(
+        json.dumps(rescan_info, ensure_ascii=False, sort_keys=True, default=str),
+        encoding="utf-8",
+    )
+
+
+def _d3_mock_amp_resume_child(
+    root_str: str,
+    run_id: str,
+    sid: str,
+    reads_log_str: str,
+    result_path_str: str,
+    mode: str,
+) -> None:
+    """子进程：只按持久根恢复/拒绝 Mock 主功放，记录有序端口读数与结果。"""
+    from app.gui_runtime import ProductionResumeServices
+    from application.resume.safety_gate import ResumeSafetyGateError
+    from infrastructure.filesystem.paths import PathService
+    from infrastructure.persistence.run_repository import RunRepository
+    from instrument.simulation_port import SimulationRunPort
+
+    paths = PathService(Path(root_str))
+    repo = RunRepository(root=paths.simulation_resume_runs_root)
+    service_mode = "formal" if mode == "expect_mode_refusal" else "mock"
+    services = ProductionResumeServices(
+        runs_root=repo.root,
+        run_repository=repo,
+        paths=paths.simulation_resume_paths,
+        simulation_resume_paths=paths.simulation_resume_paths,
+        mode=service_mode,
+    )
+    incomplete = {
+        item.stage_task_id
+        for item in services.discovery.list_incomplete_tasks()
+    }
+    if sid not in incomplete:
+        raise AssertionError(f"未完成列表缺少目标阶段任务: {sid}")
+    reads_log = Path(reads_log_str)
+    original_read = SimulationRunPort.measure_power_with_average
+    original_close = SimulationRunPort.close_all
+    state: dict[str, Any] = {"reads": 0, "closed": 0, "port_calls": 0}
+
+    def log_event(event: str, **payload: Any) -> None:
+        with reads_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {"event": event, **payload},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    default=str,
+                )
+                + "\n"
+            )
+
+    def logged_read(self):
+        frequency = float(self._frequency_ghz)
+        power = float(self._power_dbm)
+        value = original_read(self)
+        state["reads"] += 1
+        log_event(
+            "read",
+            index=state["reads"],
+            frequency_ghz=frequency,
+            power_dbm=power,
+            raw_dbm=float(value),
+        )
+        return value
+
+    def logged_close(self, *args: Any, **kwargs: Any):
+        errors = original_close(self, *args, **kwargs)
+        state["closed"] += 1
+        log_event(
+            "close_all",
+            closed=bool(getattr(self, "closed", False)),
+            errors=[str(item) for item in (errors or ())],
+        )
+        return errors
+
+    def forbid_port(*args: Any, **kwargs: Any) -> Any:
+        state["port_calls"] += 1
+        raise AssertionError("拒绝恢复时不得创建/连接仿真端口")
+
+    SimulationRunPort.measure_power_with_average = logged_read
+    SimulationRunPort.close_all = logged_close
+    outcome_payload: dict[str, Any] = {
+        "mode": mode,
+        "reads": 0,
+        "close_count": 0,
+        "port_calls": 0,
+    }
+    try:
+        overrides: dict[str, Any] = {}
+        if mode == "expect_config_refusal":
+            request = _safety_request(sid, path2_confirmed=True)
+            overrides["instrument_port_factory"] = forbid_port
+        elif mode in (
+            "expect_cleanup_refusal",
+            "expect_readings_refusal",
+            "expect_mode_refusal",
+        ):
+            request = _safety_request(
+                sid, path2_confirmed=True, config_action="restore_frozen"
+            )
+            overrides["instrument_port_factory"] = forbid_port
+        else:
+            request = _safety_request(
+                sid, path2_confirmed=True, config_action="restore_frozen"
+            )
+        try:
+            outcome = services.explicit_continue_recover(
+                request,
+                path2_confirmed=True,
+                sleep_fn=lambda _s: None,
+                ledger_sink=lambda _row: None,
+                **overrides,
+            )
+        except ResumeSafetyGateError as error:
+            if mode not in (
+                "expect_config_refusal",
+                "expect_cleanup_refusal",
+                "expect_readings_refusal",
+            ):
+                raise
+            outcome_payload.update(
+                refused=True,
+                reason_code=error.reason_code,
+                blocking_reasons=list(error.blocking_reasons),
+            )
+        else:
+            if mode in ("expect_mode_refusal", "expect_readings_refusal"):
+                if outcome.success:
+                    raise AssertionError(f"预期 {mode} 被拒绝，却返回成功结果")
+                outcome_payload.update(
+                    refused=True,
+                    success=False,
+                    reason=outcome.reason,
+                    reason_code=outcome.reason,
+                    blocking_reasons=[outcome.reason] if outcome.reason else [],
+                )
+            else:
+                if mode in (
+                    "expect_config_refusal",
+                    "expect_cleanup_refusal",
+                ):
+                    raise AssertionError(f"预期 {mode} 被安全门拒绝，却返回成功结果")
+                start = (
+                    outcome.continue_outcome.start_position
+                    if outcome.continue_outcome is not None
+                    else None
+                )
+                outcome_payload.update(
+                    refused=False,
+                    success=bool(outcome.success),
+                    delivery_status=outcome.delivery_status,
+                    reason=outcome.reason,
+                    reason_code=outcome.reason_code,
+                    measurement_id=outcome.measurement_id,
+                    start=(
+                        {
+                            "reason": start.reason,
+                            "frequency_ghz": float(start.frequency_ghz),
+                            "power_dbm": float(start.power_dbm),
+                            "scan_round": int(start.scan_round),
+                        }
+                        if start is not None
+                        else None
+                    ),
+                    recovery=(
+                        {
+                            "attempt_id": outcome.continue_outcome.recovery.attempt_id,
+                            "protection_rescan": bool(
+                                outcome.continue_outcome.recovery.protection_rescan
+                            ),
+                            "safety_check_id": outcome.continue_outcome.recovery.safety_check_id,
+                            "resumed_at": outcome.continue_outcome.recovery.resumed_at,
+                        }
+                        if outcome.continue_outcome is not None
+                        and outcome.continue_outcome.recovery is not None
+                        else None
+                    ),
+                )
+    finally:
+        SimulationRunPort.measure_power_with_average = original_read
+        SimulationRunPort.close_all = original_close
+    outcome_payload["reads"] = state["reads"]
+    outcome_payload["close_count"] = state["closed"]
+    outcome_payload["port_calls"] = state["port_calls"]
+    Path(result_path_str).write_text(
+        json.dumps(outcome_payload, ensure_ascii=False, sort_keys=True, default=str),
+        encoding="utf-8",
+    )
+
+
 class _A1EvidenceLog:
     """把 A1 测试的库/manifest/端口/发布事实写成可审计的 JSONL 原始证据。"""
 
@@ -10830,8 +11488,8 @@ class A1MockPersistentResumeAcceptanceTests(unittest.TestCase):
             paths.simulation_resume_paths.driver_mapping_results_dir,
             paths.simulation_resume_paths.amplifier_results_dir,
         )
-        for stage, sid in (("driver_mapping", dm_sid), ("amplifier", amp_sid)):
-            # 两个活动未交付任务都验证实际入口拒绝。
+        for stage, sid in (("driver_mapping", dm_sid),):
+            # 未交付的驱动映射任务验证实际入口拒绝；主功放已纳入 Mock 续测，由专项覆盖。
             files_before = _db_files_bytes(db_path)
             manifest_before = manifest_path.read_bytes()
             tree_before = _a1_tree_snapshot(paths.root)
@@ -11032,6 +11690,621 @@ class A1MockPersistentResumeAcceptanceTests(unittest.TestCase):
             holder_exitcode=exitcode,
             delivery_status=out.delivery_status,
             refusal_port_calls=[],
+        )
+
+
+    def _run_d3_child(self, target: Any, args: tuple[Any, ...], timeout: float = 180.0) -> None:
+        ctx = multiprocessing.get_context("spawn")
+        proc = ctx.Process(target=target, args=args)
+        proc.start()
+        try:
+            proc.join(timeout=timeout)
+            alive = proc.is_alive()
+            exitcode = proc.exitcode
+        finally:
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=10.0)
+            proc.close()
+        self.assertFalse(alive, f"D3 子进程超时: {target.__name__}")
+        self.assertEqual(exitcode, 0, f"D3 子进程失败: {target.__name__} exit={exitcode}")
+
+    @staticmethod
+    def _d3_log_events(path: Path) -> list[dict[str, Any]]:
+        if not path.is_file():
+            return []
+        return [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def test_mock_amplifier_ordinary_read_failure_cross_process_recovery_cleanup_guard_and_config_drift(
+        self,
+    ):
+        from app.gui_runtime import open_resume_store
+        from domain.resume.models import TaskDeliveryStatus, select_amplifier_formal_rounds
+        from infrastructure.persistence.run_repository import RunRepository
+
+        # 1) 普通读数故障：子进程完成收尾并退出；新进程只按持久断点恢复。
+        tmp, paths, factories, assembly = self._setup_mock("d3_amp_read_fail")
+        info_path = tmp / "failure-info.json"
+        self._run_d3_child(
+            _d3_mock_amp_initial_failure_child,
+            (str(paths.root), str(info_path), "normal"),
+        )
+        info = json.loads(info_path.read_text(encoding="utf-8"))
+        run_id, sid = str(info["run_id"]), str(info["sid"])
+        self.assertEqual(info["valid_frequencies_after_fail"], [1.0])
+        self.assertEqual(info["failed_freq_point_count"], 2, "失败读之前的 2 个有效点可保留")
+        self.assertEqual(info["points_after_fail"], info["committed_after_fail"])
+        self.assertEqual(
+            info["failed_freq_committed_powers"],
+            info["expected_failed_freq_first_powers"][:2],
+            "失败读数不得被计入完成点，1.1 仅保留前两个成功提交点",
+        )
+        self.assertNotIn(
+            info["failure_power_dbm"],
+            info["failed_freq_committed_powers"],
+            "失败的第三个功率点不得出现在已提交点中",
+        )
+        self.assertEqual(info["cleanup_states"][-1], "succeeded")
+        self.assertTrue(
+            any(
+                item[1] == "interrupted"
+                for item in info["attempts_after_fail"]
+            )
+        )
+
+        # 页面下一位置投影必须只读同一持久断点，并与后续跨进程安全门/服务起点一致。
+        from application.dto.resume import FrozenDocumentKind
+        from presentation.qt.resume_view_model import build_resume_projection
+
+        projection_store = open_resume_store(
+            assembly.run_repository, run_id, read_only=True, create_schema=False
+        )
+        projection_before = build_resume_projection(
+            projection_store.load_task(sid),
+            config_document=projection_store.read_frozen_document(
+                sid, FrozenDocumentKind.CONFIG
+            ),
+        )
+        self.assertIsNotNone(projection_before.next_start)
+        self.assertEqual(projection_before.next_start.reason, "unfinished_frequency")
+        self.assertAlmostEqual(projection_before.next_start.frequency_ghz, 1.1)
+        self.assertAlmostEqual(
+            projection_before.next_start.power_dbm,
+            info["expected_first_target"],
+            places=6,
+        )
+
+        reads_log = tmp / "resume-reads.jsonl"
+        result_path = tmp / "resume-result.json"
+        self._run_d3_child(
+            _d3_mock_amp_resume_child,
+            (
+                str(paths.root),
+                run_id,
+                sid,
+                str(reads_log),
+                str(result_path),
+                "resume",
+            ),
+        )
+        outcome = json.loads(result_path.read_text(encoding="utf-8"))
+        self.assertFalse(outcome["refused"])
+        self.assertTrue(outcome["success"])
+        self.assertEqual(outcome["delivery_status"], "DELIVERED")
+        self.assertEqual(outcome["start"]["reason"], "unfinished_frequency")
+        self.assertAlmostEqual(outcome["start"]["frequency_ghz"], 1.1)
+        self.assertAlmostEqual(
+            outcome["start"]["power_dbm"], info["expected_first_target"], places=6
+        )
+        self.assertGreater(
+            outcome["start"]["scan_round"], info["max_round_after_fail"]
+        )
+        self.assertEqual(projection_before.next_start.reason, outcome["start"]["reason"])
+        self.assertAlmostEqual(
+            projection_before.next_start.frequency_ghz,
+            outcome["start"]["frequency_ghz"],
+            places=6,
+        )
+        self.assertAlmostEqual(
+            projection_before.next_start.power_dbm,
+            outcome["start"]["power_dbm"],
+            places=6,
+        )
+        self.assertEqual(
+            projection_before.next_start.scan_round, outcome["start"]["scan_round"]
+        )
+        events = self._d3_log_events(reads_log)
+        reads = [item for item in events if item["event"] == "read"]
+        self.assertTrue(reads, "恢复必须记录有序端口读数")
+        self.assertAlmostEqual(reads[0]["frequency_ghz"], 1.1)
+        self.assertAlmostEqual(
+            reads[0]["power_dbm"],
+            info["expected_first_source"]["1.100000"],
+            places=6,
+            msg="端口首笔采样地址必须是未闭合频点 1.1 的首个计划功率点",
+        )
+        self.assertFalse(
+            any(abs(item["frequency_ghz"] - 1.0) <= 1e-9 for item in reads),
+            "已闭合频点 1.0 必须跳过",
+        )
+        self.assertTrue(
+            any(
+                item["event"] == "close_all" and item["closed"] is True
+                for item in events
+            ),
+            "恢复收尾必须实际释放端口",
+        )
+        store = open_resume_store(
+            assembly.run_repository, run_id, read_only=True, create_schema=False
+        )
+        summary = store.read_summary(sid)
+        self.assertIs(summary.delivery_status, TaskDeliveryStatus.DELIVERED)
+        self.assertEqual(
+            [float(value) for value in summary.progress.valid_frequencies],
+            [float(value) for value in info["grid_frequencies"]],
+        )
+        detail = store.load_task(sid)
+        grid = store.read_formal_publish_snapshot(sid)["grid"]
+        selected = select_amplifier_formal_rounds(
+            detail.rounds, detail.points, grid
+        )
+        self.assertEqual(set(selected), set(grid.frequencies))
+        self.assertGreater(
+            int(selected[1.1].scan_round),
+            info["max_round_after_fail"],
+            "1.1 正式选轮必须是恢复新轮而非中断旧轮",
+        )
+        old_round = info["failed_freq_rounds_after_fail"][0]
+        self.assertTrue(
+            any(
+                item.point.scan_round == old_round
+                and abs(float(item.point.frequency_ghz) - 1.1) <= 1e-9
+                for item in detail.points
+            ),
+            "旧提交点必须保留在存档中",
+        )
+        self.assertNotEqual(int(selected[1.1].scan_round), int(old_round))
+        result_files = sorted(
+            paths.simulation_resume_paths.amplifier_results_dir.glob("*.json")
+        )
+        self.assertEqual(len(result_files), 1, "正式结果唯一且只发布一次")
+        result_doc = json.loads(result_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(result_doc["measurement_type"], "amplifier")
+        self.assertEqual(result_doc["status"], "completed")
+        self.assertEqual(len(tuple(store.read_publish_intents(sid))), 1)
+        self._snapshot(
+            "d3_amp_ordinary_read_failure_after_cross_process_resume",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            include_content=True,
+            first_read=reads[0],
+            result_files=[str(item.name) for item in result_files],
+        )
+
+        # 2) 清理失败持久化后拒绝跨进程恢复，且零端口/零读数/零库写。
+        tmp2, paths2, factories2, assembly2 = self._setup_mock("d3_amp_cleanup_fail")
+        info_path2 = tmp2 / "failure-info.json"
+        self._run_d3_child(
+            _d3_mock_amp_initial_failure_child,
+            (str(paths2.root), str(info_path2), "cleanup_fail"),
+        )
+        info2 = json.loads(info_path2.read_text(encoding="utf-8"))
+        run_id2, sid2 = str(info2["run_id"]), str(info2["sid"])
+        self.assertIn(
+            "failed",
+            info2["cleanup_states"],
+            "注入清理失败必须持久化为 failed 清理事实",
+        )
+        db_path2 = Path(assembly2.run_repository.layout(run_id2).resume_store_path)
+        files_before2 = _db_files_bytes(db_path2)
+        manifest2 = Path(assembly2.run_repository.layout(run_id2).manifest_path)
+        manifest_before2 = manifest2.read_bytes()
+        refusal_reads2 = tmp2 / "refusal-reads.jsonl"
+        refusal_result2 = tmp2 / "refusal-result.json"
+        self._run_d3_child(
+            _d3_mock_amp_resume_child,
+            (
+                str(paths2.root),
+                run_id2,
+                sid2,
+                str(refusal_reads2),
+                str(refusal_result2),
+                "expect_cleanup_refusal",
+            ),
+        )
+        refusal2 = json.loads(refusal_result2.read_text(encoding="utf-8"))
+        self.assertTrue(refusal2["refused"])
+        self.assertEqual(refusal2["reason_code"], "cleanup_incomplete")
+        self.assertIn("cleanup_incomplete", refusal2["blocking_reasons"])
+        self.assertEqual(refusal2["reads"], 0)
+        self.assertEqual(refusal2["port_calls"], 0)
+        self.assertEqual(_db_files_bytes(db_path2), files_before2)
+        self.assertEqual(manifest2.read_bytes(), manifest_before2)
+        self._snapshot(
+            "d3_amp_cleanup_failure_refused_before_resume",
+            paths2.root,
+            assembly=assembly2,
+            run_id=run_id2,
+            sids=(sid2,),
+            refusal=refusal2,
+            db_files_before=_a1_bytes_digest_map(files_before2),
+            db_files_after=_a1_bytes_digest_map(_db_files_bytes(db_path2)),
+        )
+
+        # 3) 跨进程配置身份漂移：容器配置快照变化后拒绝续测并保留存档。
+        tmp3, paths3, factories3, assembly3 = self._setup_mock("d3_amp_config_drift")
+        info_path3 = tmp3 / "failure-info.json"
+        self._run_d3_child(
+            _d3_mock_amp_initial_failure_child,
+            (str(paths3.root), str(info_path3), "normal"),
+        )
+        info3 = json.loads(info_path3.read_text(encoding="utf-8"))
+        run_id3, sid3 = str(info3["run_id"]), str(info3["sid"])
+        repo3 = RunRepository(root=paths3.simulation_resume_runs_root)
+        layout3 = repo3.layout(run_id3)
+        drifted_cfg = repo3.read_config(run_id3)
+        drifted_cfg["test_plan"]["other_parameters"] = {"settle_delay_s": 9.9}
+        Path(layout3.config_path).write_text(
+            json.dumps(drifted_cfg, ensure_ascii=False), encoding="utf-8"
+        )
+        db_path3 = Path(layout3.resume_store_path)
+        files_before3 = _db_files_bytes(db_path3)
+        manifest3 = Path(layout3.manifest_path)
+        manifest_before3 = manifest3.read_bytes()
+        drift_reads3 = tmp3 / "drift-reads.jsonl"
+        drift_result3 = tmp3 / "drift-result.json"
+        self._run_d3_child(
+            _d3_mock_amp_resume_child,
+            (
+                str(paths3.root),
+                run_id3,
+                sid3,
+                str(drift_reads3),
+                str(drift_result3),
+                "expect_config_refusal",
+            ),
+        )
+        drift = json.loads(drift_result3.read_text(encoding="utf-8"))
+        self.assertTrue(drift["refused"])
+        self.assertIn(
+            "configuration_change_branch_required",
+            drift["blocking_reasons"],
+        )
+        self.assertEqual(drift["reads"], 0)
+        self.assertEqual(drift["port_calls"], 0)
+        self.assertEqual(_db_files_bytes(db_path3), files_before3)
+        self.assertEqual(manifest3.read_bytes(), manifest_before3)
+        self._snapshot(
+            "d3_amp_cross_process_config_drift_refused",
+            paths3.root,
+            assembly=assembly3,
+            run_id=run_id3,
+            sids=(sid3,),
+            refusal=drift,
+            db_files_before=_a1_bytes_digest_map(files_before3),
+            db_files_after=_a1_bytes_digest_map(_db_files_bytes(db_path3)),
+        )
+
+        # 4) 跨进程冻结读数身份漂移：篡改容器冻结读数快照后拒绝续测并保留存档。
+        tmp4, paths4, factories4, assembly4 = self._setup_mock("d3_amp_readings_drift")
+        info_path4 = tmp4 / "failure-info.json"
+        self._run_d3_child(
+            _d3_mock_amp_initial_failure_child,
+            (str(paths4.root), str(info_path4), "normal"),
+        )
+        info4 = json.loads(info_path4.read_text(encoding="utf-8"))
+        run_id4, sid4 = str(info4["run_id"]), str(info4["sid"])
+        repo4 = RunRepository(root=paths4.simulation_resume_runs_root)
+        layout4 = repo4.layout(run_id4)
+        frozen_readings4 = (
+            Path(layout4.run_directory)
+            / "inputs"
+            / "simulation_readings"
+            / "amplifier.json"
+        )
+        self.assertTrue(frozen_readings4.is_file())
+        frozen_readings4.write_bytes(frozen_readings4.read_bytes() + b"\n")
+        db_path4 = Path(layout4.resume_store_path)
+        files_before4 = _db_files_bytes(db_path4)
+        manifest4 = Path(layout4.manifest_path)
+        manifest_before4 = manifest4.read_bytes()
+        readings_reads4 = tmp4 / "readings-drift-reads.jsonl"
+        readings_result4 = tmp4 / "readings-drift-result.json"
+        self._run_d3_child(
+            _d3_mock_amp_resume_child,
+            (
+                str(paths4.root),
+                run_id4,
+                sid4,
+                str(readings_reads4),
+                str(readings_result4),
+                "expect_readings_refusal",
+            ),
+        )
+        readings_drift = json.loads(readings_result4.read_text(encoding="utf-8"))
+        self.assertTrue(readings_drift["refused"])
+        self.assertIn(
+            readings_drift["reason_code"],
+            ("simulation_frozen_readings_invalid", "simulation_marker_unverifiable"),
+        )
+        self.assertEqual(readings_drift["reads"], 0)
+        self.assertEqual(readings_drift["port_calls"], 0)
+        self.assertEqual(_db_files_bytes(db_path4), files_before4)
+        self.assertEqual(manifest4.read_bytes(), manifest_before4)
+        self._snapshot(
+            "d3_amp_cross_process_frozen_readings_drift_refused",
+            paths4.root,
+            assembly=assembly4,
+            run_id=run_id4,
+            sids=(sid4,),
+            refusal=readings_drift,
+            db_files_before=_a1_bytes_digest_map(files_before4),
+            db_files_after=_a1_bytes_digest_map(_db_files_bytes(db_path4)),
+        )
+
+        # 5) 跨进程模式漂移：正式模式服务尝试恢复 Mock 目标时拒绝且零端口/零库写。
+        tmp5, paths5, factories5, assembly5 = self._setup_mock("d3_amp_mode_drift")
+        info_path5 = tmp5 / "failure-info.json"
+        self._run_d3_child(
+            _d3_mock_amp_initial_failure_child,
+            (str(paths5.root), str(info_path5), "normal"),
+        )
+        info5 = json.loads(info_path5.read_text(encoding="utf-8"))
+        run_id5, sid5 = str(info5["run_id"]), str(info5["sid"])
+        repo5 = RunRepository(root=paths5.simulation_resume_runs_root)
+        layout5 = repo5.layout(run_id5)
+        db_path5 = Path(layout5.resume_store_path)
+        files_before5 = _db_files_bytes(db_path5)
+        manifest5 = Path(layout5.manifest_path)
+        manifest_before5 = manifest5.read_bytes()
+        mode_reads5 = tmp5 / "mode-drift-reads.jsonl"
+        mode_result5 = tmp5 / "mode-drift-result.json"
+        self._run_d3_child(
+            _d3_mock_amp_resume_child,
+            (
+                str(paths5.root),
+                run_id5,
+                sid5,
+                str(mode_reads5),
+                str(mode_result5),
+                "expect_mode_refusal",
+            ),
+        )
+        mode_drift = json.loads(mode_result5.read_text(encoding="utf-8"))
+        self.assertTrue(mode_drift["refused"])
+        self.assertEqual(mode_drift["reason_code"], "simulation_run_not_resume_basis")
+        self.assertEqual(mode_drift["reads"], 0)
+        self.assertEqual(mode_drift["port_calls"], 0)
+        self.assertEqual(_db_files_bytes(db_path5), files_before5)
+        self.assertEqual(manifest5.read_bytes(), manifest_before5)
+        self._snapshot(
+            "d3_amp_cross_process_mode_drift_refused",
+            paths5.root,
+            assembly=assembly5,
+            run_id=run_id5,
+            sids=(sid5,),
+            refusal=mode_drift,
+            db_files_before=_a1_bytes_digest_map(files_before5),
+            db_files_after=_a1_bytes_digest_map(_db_files_bytes(db_path5)),
+        )
+
+    def test_mock_amplifier_protection_rescan_closed_then_other_freq_interrupted_cross_process_gate_service_port_consistent(
+        self,
+    ):
+        from app.gui_runtime import open_resume_store
+        from domain.resume.models import TaskDeliveryStatus, select_amplifier_formal_rounds
+
+        tmp, paths, factories, assembly = self._setup_mock("d3_amp_protection")
+        trigger_info_path = tmp / "trigger-info.json"
+        self._run_d3_child(
+            _d3_mock_amp_protection_trigger_child,
+            (str(paths.root), str(trigger_info_path)),
+        )
+        trigger_info = json.loads(trigger_info_path.read_text(encoding="utf-8"))
+        run_id, sid = str(trigger_info["run_id"]), str(trigger_info["sid"])
+        self.assertAlmostEqual(trigger_info["triggered_frequency_ghz"], 1.0)
+        self.assertEqual(trigger_info["triggered_point_power_dbm"], -18.0)
+        self.assertEqual(trigger_info["expected_first_target"], -20.0)
+        self.assertTrue(
+            any(
+                item[2] is True
+                for item in trigger_info["rounds_after_protection"]
+            ),
+            "首轮必须保留 PROTECTION_ABORTED 轮事实",
+        )
+
+        rescan_reads_log = tmp / "rescan-reads.jsonl"
+        rescan_info_path = tmp / "rescan-info.json"
+        self._run_d3_child(
+            _d3_mock_amp_protection_rescan_fail_child,
+            (
+                str(paths.root),
+                str(trigger_info_path),
+                str(rescan_reads_log),
+                str(rescan_info_path),
+            ),
+        )
+        rescan = json.loads(rescan_info_path.read_text(encoding="utf-8"))
+        self.assertTrue(rescan["protection_cleared"])
+        self.assertEqual(rescan["valid_frequencies_after_fail"], [1.0])
+        self.assertEqual(rescan["points_at_1_1"], 0, "1.1 首读失败不得提交任何点")
+        self.assertIsNotNone(rescan["last_recovery"])
+        self.assertEqual(rescan["last_recovery"]["reason"], "protection_rescan")
+        self.assertAlmostEqual(rescan["last_recovery"]["frequency_ghz"], 1.0)
+        self.assertAlmostEqual(
+            rescan["last_recovery"]["power_dbm"],
+            trigger_info["expected_first_target"],
+        )
+        self.assertTrue(rescan["last_recovery"]["protection_rescan"])
+        self.assertEqual(rescan["cleanup_states"][-1], "succeeded")
+        self.assertGreaterEqual(rescan["close_count"], 1)
+        rescan_events = self._d3_log_events(rescan_reads_log)
+        rescan_reads = [item for item in rescan_events if item["event"] == "read"]
+        self.assertTrue(rescan_reads)
+        self.assertAlmostEqual(rescan_reads[0]["frequency_ghz"], 1.0)
+        self.assertAlmostEqual(
+            rescan_reads[0]["power_dbm"],
+            trigger_info["expected_first_source"]["1.000000"],
+            places=6,
+        )
+        self.assertAlmostEqual(
+            rescan_reads[-1]["frequency_ghz"], 1.1
+        )
+        self.assertAlmostEqual(
+            rescan_reads[-1]["power_dbm"],
+            trigger_info["expected_first_source"]["1.100000"],
+            places=6,
+        )
+
+        # 页面下一位置投影（只读持久断点）必须与安全门/服务/端口首点一致。
+        from application.dto.resume import FrozenDocumentKind
+        from presentation.qt.resume_view_model import build_resume_projection
+
+        projection_store = open_resume_store(
+            assembly.run_repository, run_id, read_only=True, create_schema=False
+        )
+        projection_before = build_resume_projection(
+            projection_store.load_task(sid),
+            config_document=projection_store.read_frozen_document(
+                sid, FrozenDocumentKind.CONFIG
+            ),
+        )
+        self.assertIsNotNone(projection_before.next_start)
+        self.assertEqual(projection_before.next_start.reason, "unfinished_frequency")
+        self.assertAlmostEqual(projection_before.next_start.frequency_ghz, 1.1)
+        self.assertAlmostEqual(
+            projection_before.next_start.power_dbm,
+            trigger_info["expected_first_target"],
+            places=6,
+        )
+
+        # 新进程恢复：安全门起点、服务首点、端口首笔采样必须一致指向 1.1 首功率点。
+        resume_reads_log = tmp / "resume-reads.jsonl"
+        resume_result_path = tmp / "resume-result.json"
+        self._run_d3_child(
+            _d3_mock_amp_resume_child,
+            (
+                str(paths.root),
+                run_id,
+                sid,
+                str(resume_reads_log),
+                str(resume_result_path),
+                "resume",
+            ),
+        )
+        outcome = json.loads(resume_result_path.read_text(encoding="utf-8"))
+        self.assertFalse(outcome["refused"])
+        self.assertTrue(outcome["success"])
+        self.assertEqual(outcome["delivery_status"], "DELIVERED")
+        self.assertEqual(outcome["start"]["reason"], "unfinished_frequency")
+        self.assertAlmostEqual(outcome["start"]["frequency_ghz"], 1.1)
+        self.assertAlmostEqual(
+            outcome["start"]["power_dbm"],
+            trigger_info["expected_first_target"],
+            places=6,
+        )
+        self.assertGreater(
+            outcome["start"]["scan_round"], rescan["max_round_after_fail"]
+        )
+        self.assertFalse(outcome["recovery"]["protection_rescan"])
+        self.assertEqual(projection_before.next_start.reason, outcome["start"]["reason"])
+        self.assertAlmostEqual(
+            projection_before.next_start.frequency_ghz,
+            outcome["start"]["frequency_ghz"],
+            places=6,
+        )
+        self.assertAlmostEqual(
+            projection_before.next_start.power_dbm,
+            outcome["start"]["power_dbm"],
+            places=6,
+        )
+        self.assertEqual(
+            projection_before.next_start.scan_round, outcome["start"]["scan_round"]
+        )
+        resume_events = self._d3_log_events(resume_reads_log)
+        resume_reads = [item for item in resume_events if item["event"] == "read"]
+        self.assertTrue(resume_reads)
+        self.assertAlmostEqual(resume_reads[0]["frequency_ghz"], 1.1)
+        self.assertAlmostEqual(
+            resume_reads[0]["power_dbm"],
+            trigger_info["expected_first_source"]["1.100000"],
+            places=6,
+            msg="受保护频点闭合后再中断另一频点，端口首笔采样不得回到旧触发频点",
+        )
+        self.assertFalse(
+            any(abs(item["frequency_ghz"] - 1.0) <= 1e-9 for item in resume_reads),
+            "已闭合的受保护频点 1.0 不得在普通续测重采",
+        )
+        self.assertTrue(
+            any(
+                item["event"] == "close_all" and item["closed"] is True
+                for item in resume_events
+            )
+        )
+
+        store = open_resume_store(
+            assembly.run_repository, run_id, read_only=True, create_schema=False
+        )
+        summary = store.read_summary(sid)
+        self.assertIs(summary.delivery_status, TaskDeliveryStatus.DELIVERED)
+        self.assertEqual(
+            [float(value) for value in summary.progress.valid_frequencies],
+            [float(value) for value in trigger_info["grid_frequencies"]],
+        )
+        detail = store.load_task(sid)
+        grid = store.read_formal_publish_snapshot(sid)["grid"]
+        selected = select_amplifier_formal_rounds(
+            detail.rounds, detail.points, grid
+        )
+        self.assertEqual(set(selected), set(grid.frequencies))
+        self.assertGreater(
+            int(selected[1.0].scan_round),
+            int(trigger_info["triggered_round"]),
+            "1.0 正式选轮必须是授权重扫闭合轮而非保护中止轮",
+        )
+        self.assertGreater(
+            int(selected[1.1].scan_round),
+            rescan["max_round_after_fail"],
+            "1.1 正式选轮必须是本次恢复新轮",
+        )
+        self.assertTrue(
+            any(
+                item.point.scan_round == int(trigger_info["triggered_round"])
+                and abs(float(item.point.frequency_ghz) - 1.0) <= 1e-9
+                for item in detail.points
+            ),
+            "保护中止轮旧提交点必须保留在存档中",
+        )
+        result_files = sorted(
+            paths.simulation_resume_paths.amplifier_results_dir.glob("*.json")
+        )
+        self.assertEqual(len(result_files), 1, "正式结果唯一且只发布一次")
+        self.assertEqual(
+            len(tuple(store.read_publish_intents(sid))), 1
+        )
+        self._snapshot(
+            "d3_amp_protection_rescan_closed_then_interrupted_recovered",
+            paths.root,
+            assembly=assembly,
+            run_id=run_id,
+            sids=(sid,),
+            include_content=True,
+            trigger_info=trigger_info,
+            rescan_info=rescan,
+            resume_first_read=resume_reads[0],
+            outcome=outcome,
+            ui_projection={
+                "reason": projection_before.next_start.reason,
+                "frequency_ghz": float(projection_before.next_start.frequency_ghz),
+                "power_dbm": float(projection_before.next_start.power_dbm),
+                "scan_round": int(projection_before.next_start.scan_round),
+            },
         )
 
 

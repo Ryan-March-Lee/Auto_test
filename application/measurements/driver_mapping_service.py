@@ -94,6 +94,7 @@ from domain.resume.models import (
     driver_mapping_frequency_round_has_distinct_raw_support,
     evaluate_measurement_completion,
     parse_stage_task_id,
+    plan_driver_mapping_resume_rounds,
     select_driver_mapping_formal_rounds,
 )
 from application.ports.measurement_instrument import (
@@ -1032,24 +1033,21 @@ class DriverPowerMappingService(_Service):
         if read_only:
             raise MeasurementError("只读续测存档不允许启动续测写入")
 
-        completed = self._completed_frequency_rounds(detail)
-        incomplete_freqs = [
-            frequency
-            for frequency in self._grid_frequencies()
-            if frequency not in completed
-        ]
-        # 新轮必须晚于库内所有已持久化的轮次与点事实，旧档缺失轮次登记时也不能复用
-        # 旧点所在轮号或回填缺失状态；全新任务尚无任何轮次/点时仍从第 1 轮开始。
-        observed_rounds = [item.scan_round for item in detail.rounds]
-        observed_rounds.extend(point.point.scan_round for point in detail.points)
-        if progress.scan_round > 1:
-            observed_rounds.append(progress.scan_round)
-        next_round = max(observed_rounds, default=0) + 1
-        if next_round + len(incomplete_freqs) - 1 > 2**63 - 1:
+        frequency_schedule = plan_driver_mapping_resume_rounds(
+            detail.rounds,
+            detail.points,
+            self._grid,
+            progress_scan_round=progress.scan_round,
+            protection=summary.protection,
+        )
+        if not frequency_schedule:
+            raise MeasurementError("驱放映射未发现未闭合频点，拒绝启动测量")
+        next_round = frequency_schedule[0][1]
+        if next_round + len(frequency_schedule) - 1 > 2**63 - 1:
             raise MeasurementError("续测扫描轮次已达到可持久化上限，拒绝启动硬件动作")
         frequency_rounds = tuple(
-            (Frequency.from_ghz(frequency), next_round + index)
-            for index, frequency in enumerate(incomplete_freqs)
+            (Frequency.from_ghz(frequency), round_number)
+            for frequency, round_number in frequency_schedule
         )
         return _DriverMappingPlan(
             "run",

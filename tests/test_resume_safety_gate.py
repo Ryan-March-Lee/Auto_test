@@ -23,11 +23,13 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import sqlite3
 import tempfile
 import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from application.dto.resume import (
     CreateResumeTaskRequest,
@@ -37,6 +39,7 @@ from application.dto.resume import (
     ResumeSafetyCheckRequest,
 )
 from application.ports.resume_safety import ResumeSafetyCheckError, ResumeSafetyCheckPort
+from application.ports.resume_store import ResumeStoreError
 from application.ports.measurement_session import (
     CleanupRecord,
     CleanupStepStatus,
@@ -73,11 +76,15 @@ from domain.resume.models import (
     AttemptOutcome,
     AttemptRecord,
     CommittedPoint,
+    CompletionMarkers,
     InterruptionKind,
     InterruptionRecord,
     LogicalPointIdentity,
+    POINT_KIND_DRIVER_RAW,
+    POINT_KIND_TARGET,
     PlannedMeasurementGrid,
     ProtectionRecord,
+    ResumeContractError,
     ResumeLifecycleState,
     RecoveryRecord,
     ScanRound,
@@ -382,9 +389,10 @@ class ResumeSafetyGateUnitTestCase(unittest.TestCase):
         seed_points: bool = True,
         protection: ProtectionRecord | None = None,
         commit_after_protection: bool = False,
+        grid: PlannedMeasurementGrid | None = None,
     ) -> tuple[str, PlannedMeasurementGrid]:
         sid = f"{run_id}:{stage}"
-        grid = _grid(sid, stage)
+        grid = grid if grid is not None else _grid(sid, stage)
         identity = StageTaskIdentity.create(run_id, stage)
         cfg_dict = run_config or {
             "test_frequencies": list(grid.frequencies),
@@ -2046,6 +2054,700 @@ class SameLeaseUseCaseHandshakeTests(ResumeSafetyGateUnitTestCase):
 def _seed_grid_sid(run_id: str, stage: str) -> tuple[str, PlannedMeasurementGrid]:
     sid = f"{run_id}:{stage}"
     return sid, _grid(sid, stage)
+
+
+class C2SafetyGateBoundaryRegressionTests(ResumeSafetyGateUnitTestCase):
+    """C2：旧档缺失轮次状态起点对齐与服务共享公式，损坏/不一致断点 fail-closed。"""
+
+    @staticmethod
+    def _db_bytes(db_path: Path) -> dict[str, bytes]:
+        result = {}
+        for suffix in ("", "-wal"):
+            candidate = Path(f"{db_path}{suffix}")
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                result[candidate.name] = candidate.read_bytes()
+        return result
+
+    def _seed_driver_task(
+        self, store: SqliteResumeStore, run_id: str
+    ) -> tuple[str, PlannedMeasurementGrid]:
+        return self._seed_task(
+            store,
+            run_id=run_id,
+            stage="driver_mapping",
+            kind=InterruptionKind.COMMUNICATION_ERROR,
+            seed_points=False,
+        )
+
+    def _seed_driver_grid_task(
+        self,
+        store: SqliteResumeStore,
+        run_id: str,
+        *,
+        kind: InterruptionKind = InterruptionKind.COMMUNICATION_ERROR,
+        seed_points: bool = False,
+        frequencies: tuple[float, ...] = (1.0, 2.0),
+        targets: tuple[float, ...] = (-20.0, -10.0),
+    ) -> tuple[str, PlannedMeasurementGrid]:
+        sid = f"{run_id}:driver_mapping"
+        grid = PlannedMeasurementGrid(
+            stage_task_id=sid,
+            stage="driver_mapping",
+            frequencies=tuple(float(value) for value in frequencies),
+            target_inputs_dbm=tuple(float(value) for value in targets),
+        )
+        self._seed_task(
+            store,
+            run_id=run_id,
+            stage="driver_mapping",
+            kind=kind,
+            seed_points=seed_points,
+            grid=grid,
+        )
+        return sid, grid
+
+    def _commit_driver_round(
+        self,
+        store: SqliteResumeStore,
+        sid: str,
+        grid: PlannedMeasurementGrid,
+        *,
+        scan_round: int,
+        frequencies: tuple[float, ...],
+        close: bool = True,
+    ) -> None:
+        status = ScanRoundStatus.COMPLETED if close else ScanRoundStatus.IN_PROGRESS
+        round_value = ScanRound(
+            stage_task_id=sid,
+            scan_round=scan_round,
+            status=status,
+            started_at="2026-12-26T12:00:10Z",
+            ended_at="2026-12-26T12:00:30Z" if close else None,
+        )
+        commit_round = (
+            ScanRound(
+                stage_task_id=sid,
+                scan_round=scan_round,
+                status=ScanRoundStatus.IN_PROGRESS,
+                started_at="2026-12-26T12:00:10Z",
+                ended_at=None,
+            )
+            if close
+            else round_value
+        )
+        markers = CompletionMarkers(
+            stage_task_id=sid,
+            scan_round=scan_round,
+            completed_frequencies=tuple(float(f) for f in frequencies),
+            completed_target_points=tuple(
+                (float(frequency), float(target))
+                for frequency in frequencies
+                for target in grid.target_inputs_dbm
+            ),
+        )
+        for frequency in frequencies:
+            for target in grid.target_inputs_dbm:
+                source = float(target) - 1.0
+                store.commit_point(
+                    sid,
+                    CommittedPoint(
+                        point=LogicalPointIdentity(
+                            stage_task_id=sid,
+                            measurement_type="driver_power_mapping",
+                            scan_round=scan_round,
+                            frequency_ghz=float(frequency),
+                            kind=POINT_KIND_DRIVER_RAW,
+                            source_power_dbm=source,
+                        ),
+                        values={
+                            "source_power_dbm": source,
+                            "driver_output_power_dbm": float(target),
+                            "gain_db": float(target) - source,
+                            "analyzer_raw_dbm": float(target) - 10.0,
+                        },
+                        valid=True,
+                        complete=True,
+                    ),
+                    markers=markers,
+                    scan_round=commit_round,
+                )
+                store.commit_point(
+                    sid,
+                    CommittedPoint(
+                        point=LogicalPointIdentity(
+                            stage_task_id=sid,
+                            measurement_type="driver_power_mapping",
+                            scan_round=scan_round,
+                            frequency_ghz=float(frequency),
+                            target_input_dbm=float(target),
+                            kind=POINT_KIND_TARGET,
+                        ),
+                        values={
+                            "target_input_power_dbm": float(target),
+                            "source_power_dbm": source,
+                            "driver_output_power_dbm": float(target),
+                            "gain_db": float(target) - source,
+                        },
+                        valid=True,
+                        complete=True,
+                    ),
+                    markers=markers,
+                    scan_round=commit_round,
+                )
+        if close:
+            store.save_scan_round(sid, round_value)
+
+    def _save_cleared_driver_protection(
+        self,
+        store: SqliteResumeStore,
+        sid: str,
+        grid: PlannedMeasurementGrid,
+        *,
+        frequency: float,
+        triggered_round: int,
+        point_scan_round: int | None = None,
+    ) -> None:
+        point = LogicalPointIdentity(
+            stage_task_id=sid,
+            measurement_type="driver_power_mapping",
+            scan_round=(
+                triggered_round if point_scan_round is None else point_scan_round
+            ),
+            frequency_ghz=float(frequency),
+            target_input_dbm=float(grid.target_inputs_dbm[0]),
+            kind=POINT_KIND_TARGET,
+        )
+        store.save_protection(
+            sid,
+            ProtectionRecord(
+                stage_task_id=sid,
+                triggered=True,
+                active=False,
+                operator_cleared=True,
+                trigger_reason="DUT input power exceeded limit",
+                triggered_round=triggered_round,
+                triggered_point=point,
+                cleared_at="2026-12-26T12:10:00Z",
+            ),
+        )
+
+    @staticmethod
+    def _raw_attempt_count(db_path: Path, sid: str) -> int:
+        connection = sqlite3.connect(str(db_path))
+        try:
+            return int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM attempts WHERE stage_task_id = ?",
+                    (sid,),
+                ).fetchone()[0]
+            )
+        finally:
+            connection.close()
+
+    def test_c2_driver_mapping_protection_rescan_grid_1_2_service_mismatch_fails_closed(self):
+        run_id = "20261226T120300Z_c2protmismatch"
+        store = self._store(run_id)
+        sid, grid = self._seed_driver_grid_task(
+            store,
+            run_id,
+            kind=InterruptionKind.PROTECTION_TRIGGERED,
+        )
+        # 网格 (1,2) 中触发点位于非首个未闭合频点 2.0：服务实际先测 1.0，不能放行重扫 2.0。
+        self._save_cleared_driver_protection(
+            store,
+            sid,
+            grid,
+            frequency=2.0,
+            triggered_round=1,
+            point_scan_round=1,
+        )
+        detail_before = store.load_task(sid)
+        db_path = self.root / f"{run_id}.sqlite3"
+        before_bytes = self._db_bytes(db_path)
+        gate, events, inst = self._make_gate(store, sid, grid)
+        called = []
+        with self.assertRaises(ResumeSafetyGateError) as caught:
+            gate.explicit_continue(
+                _options(sid),
+                measure=lambda ctx: called.append(ctx),
+            )
+        self.assertEqual(
+            caught.exception.reason_code, "protection_rescan_wrong_start"
+        )
+        self.assertIn(
+            "protection_rescan_wrong_start", caught.exception.blocking_reasons
+        )
+        self.assertEqual(called, [])
+        self.assertEqual(events, [])
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(self._db_bytes(db_path), before_bytes)
+        self.assertEqual(
+            self._raw_attempt_count(db_path, sid), len(detail_before.attempts)
+        )
+
+    def test_c2_driver_mapping_protection_rescan_matches_service_first_start_on_grid_1_2(self):
+        run_id = "20261226T120301Z_c2protmatch"
+        store = self._store(run_id)
+        sid, grid = self._seed_driver_grid_task(
+            store,
+            run_id,
+            kind=InterruptionKind.PROTECTION_TRIGGERED,
+        )
+        # 1.0 已闭合，2.0 未闭合且保护触发于 2.0 第 2 轮：服务/安全门均从 2.0 新轮 3 开始。
+        self._commit_driver_round(
+            store, sid, grid, scan_round=1, frequencies=(1.0,)
+        )
+        self._save_cleared_driver_protection(
+            store,
+            sid,
+            grid,
+            frequency=2.0,
+            triggered_round=2,
+            point_scan_round=2,
+        )
+        gate, _events, _inst = self._make_gate(store, sid, grid)
+        seen = []
+        outcome = gate.explicit_continue(
+            _options(sid),
+            measure=lambda ctx: (seen.append(ctx.start), {"ok": True})[1],
+        )
+        start = outcome.start_position
+        self.assertEqual(seen, [start])
+        self.assertEqual(start.reason, "protection_rescan")
+        self.assertEqual(float(start.frequency_ghz), 2.0)
+        self.assertEqual(start.scan_round, 3)
+        self.assertEqual(float(start.target_input_dbm), -20.0)
+        self.assertTrue(outcome.recovery.protection_rescan)
+        self.assertEqual(outcome.recovery.start_position, start)
+
+    def test_c2_driver_mapping_all_closed_with_cleared_protection_rejects_measure_path(self):
+        run_id = "20261226T120302Z_c2protclosed"
+        store = self._store(run_id)
+        sid, grid = self._seed_driver_grid_task(
+            store,
+            run_id,
+            kind=InterruptionKind.PROTECTION_TRIGGERED,
+        )
+        self._commit_driver_round(
+            store, sid, grid, scan_round=1, frequencies=(1.0, 2.0)
+        )
+        self._save_cleared_driver_protection(
+            store,
+            sid,
+            grid,
+            frequency=1.0,
+            triggered_round=2,
+            point_scan_round=2,
+        )
+        detail_before = store.load_task(sid)
+        db_path = self.root / f"{run_id}.sqlite3"
+        before_bytes = self._db_bytes(db_path)
+        gate, events, inst = self._make_gate(store, sid, grid)
+        called = []
+        with self.assertRaises(ResumeSafetyGateError) as caught:
+            gate.explicit_continue(
+                _options(sid),
+                measure=lambda ctx: called.append(ctx),
+            )
+        self.assertEqual(caught.exception.reason_code, "resume_measurement_complete")
+        self.assertIn(
+            "resume_measurement_complete", caught.exception.blocking_reasons
+        )
+        self.assertEqual(called, [])
+        self.assertEqual(events, [])
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(self._db_bytes(db_path), before_bytes)
+        self.assertEqual(
+            self._raw_attempt_count(db_path, sid), len(detail_before.attempts)
+        )
+
+    def test_c2_driver_mapping_start_round_matches_service_formula_with_missing_round_status(self):
+        # 1) 点事实所在轮次缺少 scan_rounds 状态行（C1 旧档形态）：新轮必须晚于点事实轮次。
+        run_id = "20261226T120200Z_c2oldround"
+        store = self._store(run_id)
+        sid, grid = self._seed_driver_task(store, run_id)
+        self._commit_some_points(
+            store, sid, "driver_mapping", grid, count=1, scan_round=4
+        )
+        with store._transaction() as connection:
+            connection.execute(
+                "DELETE FROM scan_rounds WHERE stage_task_id = ? AND scan_round = 4",
+                (sid,),
+            )
+        detail = store.load_task(sid)
+        self.assertEqual(detail.rounds, ())
+        self.assertEqual({item.point.scan_round for item in detail.points}, {4})
+        self.assertEqual(store.read_progress(sid).scan_round, 4)
+
+        gate, events, _inst = self._make_gate(store, sid, grid)
+        seen: list = []
+        outcome = gate.explicit_continue(
+            _options(sid), measure=lambda ctx: (seen.append(ctx.start), {"ok": True})[1]
+        )
+        self.assertEqual(outcome.start_position.scan_round, 5)
+        self.assertEqual(outcome.start_position.frequency_ghz, 1.0)
+        self.assertEqual(outcome.start_position.target_input_dbm, -20.0)
+        self.assertEqual(outcome.start_position.reason, "unfinished_frequency_group")
+        self.assertEqual(seen, [outcome.start_position])
+        self.assertEqual(events[0], "factory:connect")
+        self.assertIn("inst:power_on_driver", events)
+
+        # 2) 仅有大于 1 的进度轮（点与轮次行均被清理）：起点同样不得回退到旧进度标记。
+        run_id2 = "20261226T120201Z_c2prog"
+        store2 = self._store(run_id2)
+        sid2, grid2 = self._seed_driver_task(store2, run_id2)
+        self._commit_some_points(
+            store2, sid2, "driver_mapping", grid2, count=1, scan_round=3
+        )
+        with store2._transaction() as connection:
+            connection.execute(
+                "DELETE FROM points WHERE stage_task_id = ? AND scan_round = 3",
+                (sid2,),
+            )
+            connection.execute(
+                "DELETE FROM scan_rounds WHERE stage_task_id = ? AND scan_round = 3",
+                (sid2,),
+            )
+        self.assertEqual(store2.load_task(sid2).points, ())
+        self.assertEqual(store2.read_progress(sid2).scan_round, 3)
+        gate2, _events2, _inst2 = self._make_gate(store2, sid2, grid2)
+        outcome2 = gate2.explicit_continue(
+            _options(sid2), measure=lambda ctx: {"start": ctx.start}
+        )
+        self.assertEqual(outcome2.start_position.scan_round, 4)
+
+    def test_c2_corrupted_or_inconsistent_driver_breakpoint_fails_closed_zero_port(self):
+        # 1) 点正文 JSON 损坏：在创建端口/尝试前失败关闭，存档字节不变。
+        run_id = "20261226T120202Z_c2corrupt"
+        store = self._store(run_id)
+        sid, grid = self._seed_task(
+            store,
+            run_id=run_id,
+            stage="driver_mapping",
+            kind=InterruptionKind.COMMUNICATION_ERROR,
+            seed_points=True,
+        )
+        attempts_before = store.load_task(sid).attempts
+        self.assertGreaterEqual(len(attempts_before), 1)
+        with store._transaction() as connection:
+            connection.execute(
+                "UPDATE points SET values_json = '{broken' WHERE stage_task_id = ?",
+                (sid,),
+            )
+        db_path = self.root / f"{run_id}.sqlite3"
+        before_bytes = self._db_bytes(db_path)
+        gate, events, inst = self._make_gate(store, sid, grid)
+        with self.assertRaises(ResumeSafetyGateError) as caught:
+            gate.explicit_continue(
+                _options(sid),
+                measure=lambda _ctx: (_ for _ in ()).throw(
+                    AssertionError("损坏断点不得进入测量")
+                ),
+            )
+        self.assertIn("resume_store_unreadable", caught.exception.blocking_reasons)
+        self.assertFalse(any(item.startswith("factory:") for item in events))
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(events, [])
+        self.assertEqual(self._db_bytes(db_path), before_bytes)
+        raw_conn = sqlite3.connect(str(db_path))
+        try:
+            attempts_after = raw_conn.execute(
+                "SELECT COUNT(*) FROM attempts WHERE stage_task_id = ?", (sid,)
+            ).fetchone()[0]
+        finally:
+            raw_conn.close()
+        self.assertEqual(attempts_after, len(attempts_before))
+
+        # 2) 点频点越出冻结网格：领域选轮/起点推导失败同样 fail-closed，端口/尝试/采点为零。
+        run_id2 = "20261226T120203Z_c2badstate"
+        store2 = self._store(run_id2)
+        sid2, grid2 = self._seed_task(
+            store2,
+            run_id=run_id2,
+            stage="driver_mapping",
+            kind=InterruptionKind.COMMUNICATION_ERROR,
+            seed_points=False,
+        )
+        self._commit_some_points(
+            store2, sid2, "driver_mapping", grid2, count=1, scan_round=2
+        )
+        with store2._transaction() as connection:
+            connection.execute(
+                "UPDATE points SET frequency_ghz = 9.9 WHERE stage_task_id = ?",
+                (sid2,),
+            )
+        attempts2 = store2.load_task(sid2).attempts
+        db_path2 = self.root / f"{run_id2}.sqlite3"
+        before2 = self._db_bytes(db_path2)
+        gate2, events2, inst2 = self._make_gate(store2, sid2, grid2)
+        with self.assertRaises(ResumeSafetyGateError) as caught2:
+            gate2.explicit_continue(
+                _options(sid2),
+                measure=lambda _ctx: (_ for _ in ()).throw(
+                    AssertionError("越界断点不得进入测量")
+                ),
+            )
+        self.assertIn("resume_start_state_invalid", caught2.exception.blocking_reasons)
+        self.assertFalse(any(item.startswith("factory:") for item in events2))
+        self.assertEqual(inst2.calls, [])
+        self.assertEqual(self._db_bytes(db_path2), before2)
+        raw_conn2 = sqlite3.connect(str(db_path2))
+        try:
+            attempts2_after = raw_conn2.execute(
+                "SELECT COUNT(*) FROM attempts WHERE stage_task_id = ?", (sid2,)
+            ).fetchone()[0]
+        finally:
+            raw_conn2.close()
+        self.assertEqual(attempts2_after, len(attempts2))
+
+    def test_c2_top_level_store_read_contract_errors_wrap_or_preserve_ownership(self):
+        cases = (
+            ("read_summary", ResumeContractError("bad summary contract")),
+            ("read_summary", ValueError("bad summary value")),
+            ("read_summary", TypeError("bad summary type")),
+            ("read_summary", KeyError("bad summary key")),
+            ("load_task", ResumeContractError("bad detail contract")),
+            ("load_task", ValueError("bad detail value")),
+            ("load_task", TypeError("bad detail type")),
+            ("load_task", KeyError("bad detail key")),
+        )
+        for index, (method, error) in enumerate(cases):
+            run_id = f"20261226T120310Z_c2wrap{index}"
+            store = self._store(run_id)
+            sid, grid = self._seed_driver_task(store, run_id)
+            db_path = self.root / f"{run_id}.sqlite3"
+            before_bytes = self._db_bytes(db_path)
+            attempts_before = self._raw_attempt_count(db_path, sid)
+            gate, events, inst = self._make_gate(store, sid, grid)
+            called: list = []
+            with patch.object(store, method, side_effect=error):
+                with self.assertRaises(ResumeSafetyGateError) as caught:
+                    gate.explicit_continue(
+                        _options(sid),
+                        measure=lambda ctx: (
+                            called.append(ctx),
+                            (_ for _ in ()).throw(
+                                AssertionError("读取异常不得进入测量")
+                            ),
+                        ),
+                    )
+            self.assertEqual(
+                caught.exception.reason_code, "resume_store_unreadable"
+            )
+            self.assertIn(
+                "resume_store_unreadable", caught.exception.blocking_reasons
+            )
+            self.assertIs(caught.exception.__cause__, error)
+            self.assertEqual(called, [])
+            self.assertFalse(any(item.startswith("factory:") for item in events))
+            self.assertEqual(events, [])
+            self.assertEqual(inst.calls, [])
+            self.assertEqual(self._db_bytes(db_path), before_bytes)
+            self.assertEqual(
+                self._raw_attempt_count(db_path, sid), attempts_before
+            )
+
+        # 既有 ResumeStoreError 仍包装为门面错误并保留稳定 reason_code。
+        run_id = "20261226T120311Z_c2wrapstore"
+        store = self._store(run_id)
+        sid, grid = self._seed_driver_task(store, run_id)
+        db_path = self.root / f"{run_id}.sqlite3"
+        before_bytes = self._db_bytes(db_path)
+        attempts_before = self._raw_attempt_count(db_path, sid)
+        gate, events, inst = self._make_gate(store, sid, grid)
+        store_error = ResumeStoreError(
+            "corrupted rows", reason_code="store_corrupt"
+        )
+        with patch.object(store, "read_summary", side_effect=store_error):
+            with self.assertRaises(ResumeSafetyGateError) as caught:
+                gate.explicit_continue(
+                    _options(sid), measure=lambda _ctx: {"unexpected": True}
+                )
+        self.assertEqual(caught.exception.reason_code, "resume_store_unreadable")
+        self.assertIs(caught.exception.__cause__, store_error)
+        self.assertEqual(events, [])
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(self._db_bytes(db_path), before_bytes)
+        self.assertEqual(self._raw_attempt_count(db_path, sid), attempts_before)
+
+        # 所有权异常必须原样抛出，不被安全门契约包装吞掉或改类。
+        for index, (method, error) in enumerate(
+            (
+                ("read_summary", ResumeOwnershipError("ownership summary")),
+                ("load_task", ResumeOwnershipError("ownership load")),
+            )
+        ):
+            run_id = f"20261226T120312Z_c2own{index}"
+            store = self._store(run_id)
+            sid, grid = self._seed_driver_task(store, run_id)
+            db_path = self.root / f"{run_id}.sqlite3"
+            before_bytes = self._db_bytes(db_path)
+            attempts_before = self._raw_attempt_count(db_path, sid)
+            gate, events, inst = self._make_gate(store, sid, grid)
+            with patch.object(store, method, side_effect=error):
+                with self.assertRaises(ResumeOwnershipError) as caught:
+                    gate.explicit_continue(
+                        _options(sid), measure=lambda _ctx: {"unexpected": True}
+                    )
+            self.assertIs(caught.exception, error)
+            self.assertIs(type(caught.exception), ResumeOwnershipError)
+            self.assertEqual(events, [])
+            self.assertEqual(inst.calls, [])
+            self.assertEqual(self._db_bytes(db_path), before_bytes)
+            self.assertEqual(
+                self._raw_attempt_count(db_path, sid), attempts_before
+            )
+
+        # 起点推导内部读取失败与所有权异常亦保持同样门面边界。
+        run_id = "20261226T120313Z_c2wrapalign"
+        store = self._store(run_id)
+        sid, grid = self._seed_driver_task(store, run_id)
+        summary = store.read_summary(sid)
+        contract_error = ValueError("bad aligned load")
+        with patch.object(store, "load_task", side_effect=contract_error):
+            with self.assertRaises(ResumeSafetyGateError) as caught:
+                ResumeSafetyGate._compute_service_aligned_start(
+                    sid, "driver_mapping", store, summary, grid
+                )
+        self.assertEqual(caught.exception.reason_code, "resume_start_state_invalid")
+        self.assertIs(caught.exception.__cause__, contract_error)
+        ownership_error = ResumeOwnershipError("ownership aligned load")
+        with patch.object(store, "load_task", side_effect=ownership_error):
+            with self.assertRaises(ResumeOwnershipError) as caught:
+                ResumeSafetyGate._compute_service_aligned_start(
+                    sid, "driver_mapping", store, summary, grid
+                )
+        self.assertIs(caught.exception, ownership_error)
+
+    def test_c2_corrupted_store_fields_fail_closed_zero_port_and_unchanged_archive(self):
+        first_point_row = (
+            "(SELECT rowid FROM points WHERE stage_task_id = ? "
+            "ORDER BY rowid LIMIT 1)"
+        )
+        cases = (
+            (
+                "frequency",
+                "UPDATE points SET frequency_ghz = 0 "
+                f"WHERE rowid = {first_point_row}",
+            ),
+            (
+                "kind",
+                "UPDATE points SET point_kind = 'bogus' "
+                f"WHERE rowid = {first_point_row}",
+            ),
+            (
+                "round",
+                "UPDATE points SET scan_round = 0 "
+                f"WHERE rowid = {first_point_row}",
+            ),
+            (
+                "protection",
+                "UPDATE protection_states SET triggered_round = 0 "
+                "WHERE stage_task_id = ?",
+            ),
+        )
+        for index, (label, sql) in enumerate(cases):
+            with self.subTest(label=label):
+                run_id = f"20261226T120320Z_c2field{index}"
+                store = self._store(run_id)
+                sid, grid = self._seed_driver_grid_task(
+                    store,
+                    run_id,
+                    kind=(
+                        InterruptionKind.PROTECTION_TRIGGERED
+                        if label == "protection"
+                        else InterruptionKind.COMMUNICATION_ERROR
+                    ),
+                    seed_points=True,
+                )
+                if label == "protection":
+                    self._save_cleared_driver_protection(
+                        store,
+                        sid,
+                        grid,
+                        frequency=1.0,
+                        triggered_round=1,
+                        point_scan_round=1,
+                    )
+                db_path = self.root / f"{run_id}.sqlite3"
+                raw_conn = sqlite3.connect(str(db_path))
+                try:
+                    raw_conn.execute("PRAGMA ignore_check_constraints = ON")
+                    raw_conn.execute(sql, (sid,))
+                    raw_conn.commit()
+                finally:
+                    raw_conn.close()
+                attempts_before = self._raw_attempt_count(db_path, sid)
+                before_bytes = self._db_bytes(db_path)
+                gate, events, inst = self._make_gate(store, sid, grid)
+                called: list = []
+                with self.assertRaises(ResumeSafetyGateError) as caught:
+                    gate.explicit_continue(
+                        _options(sid),
+                        measure=lambda ctx: (
+                            called.append(ctx),
+                            (_ for _ in ()).throw(
+                                AssertionError("损坏字段不得进入测量")
+                            ),
+                        ),
+                    )
+                self.assertEqual(
+                    caught.exception.reason_code, "resume_store_unreadable"
+                )
+                self.assertIn(
+                    "resume_store_unreadable", caught.exception.blocking_reasons
+                )
+                self.assertEqual(called, [])
+                self.assertFalse(any(item.startswith("factory:") for item in events))
+                self.assertEqual(events, [])
+                self.assertEqual(inst.calls, [])
+                self.assertEqual(self._db_bytes(db_path), before_bytes)
+                self.assertEqual(
+                    self._raw_attempt_count(db_path, sid), attempts_before
+                )
+
+    def test_c2_driver_mapping_non_measuring_archive_rejects_measure_path_before_port(self):
+        run_id = "20261226T120330Z_c2publishincomplete"
+        store = self._store(run_id)
+        sid, grid = self._seed_driver_grid_task(store, run_id, seed_points=True)
+        db_path = self.root / f"{run_id}.sqlite3"
+        raw_conn = sqlite3.connect(str(db_path))
+        try:
+            raw_conn.execute("PRAGMA ignore_check_constraints = ON")
+            raw_conn.execute(
+                "UPDATE stage_tasks SET delivery_status = 'PENDING_PUBLISH' "
+                "WHERE stage_task_id = ?",
+                (sid,),
+            )
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+        attempts_before = self._raw_attempt_count(db_path, sid)
+        before_bytes = self._db_bytes(db_path)
+        gate, events, inst = self._make_gate(store, sid, grid)
+        called: list = []
+        with self.assertRaises(ResumeSafetyGateError) as caught:
+            gate.explicit_continue(
+                _options(sid),
+                measure=lambda ctx: (
+                    called.append(ctx),
+                    (_ for _ in ()).throw(
+                        AssertionError("非 MEASURING 存档不得进入测量")
+                    ),
+                ),
+            )
+        self.assertEqual(
+            caught.exception.reason_code, "resume_start_state_invalid"
+        )
+        self.assertIn(
+            "resume_start_state_invalid", caught.exception.blocking_reasons
+        )
+        self.assertEqual(called, [])
+        self.assertFalse(any(item.startswith("factory:") for item in events))
+        self.assertEqual(events, [])
+        self.assertEqual(inst.calls, [])
+        self.assertEqual(self._db_bytes(db_path), before_bytes)
+        self.assertEqual(self._raw_attempt_count(db_path, sid), attempts_before)
 
 
 def report_id(outcome) -> str:

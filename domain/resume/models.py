@@ -989,6 +989,8 @@ def _validate_driver_mapping_round_inputs(
             raise ResumeContractError("同一阶段任务的扫描轮次号不能重复")
         seen_rounds.add(item.scan_round)
     point_items = tuple(points)
+    grid_frequencies = {float(value) for value in grid.frequencies}
+    grid_targets = {float(value) for value in grid.target_inputs_dbm}
     for item in point_items:
         if not isinstance(item, CommittedPoint):
             raise ResumeContractError("points 必须全部是 CommittedPoint")
@@ -996,6 +998,12 @@ def _validate_driver_mapping_round_inputs(
             raise ResumeContractError("点事实必须属于目标阶段任务")
         if item.point.measurement_type != STAGE_SPECS[STAGE_DRIVER_MAPPING].measurement_type:
             raise ResumeContractError("点事实 measurement_type 与驱放映射阶段不一致")
+        if float(item.point.frequency_ghz) not in grid_frequencies:
+            raise ResumeContractError("驱放映射点事实频点不在冻结计划网格内")
+        if item.point.kind == POINT_KIND_TARGET:
+            target = item.point.target_input_dbm
+            if target is None or float(target) not in grid_targets:
+                raise ResumeContractError("驱放映射目标点输入功率不在冻结目标网格内")
     return round_items, point_items
 
 
@@ -1203,6 +1211,56 @@ def select_driver_mapping_formal_rounds(
     if require_all_frequencies and problems:
         raise ResumeContractError("驱放映射完成事实不完整: " + "; ".join(problems))
     return selected
+
+
+def plan_driver_mapping_resume_rounds(
+    rounds: Iterable[ScanRound],
+    points: Iterable[CommittedPoint],
+    grid: PlannedMeasurementGrid,
+    *,
+    progress_scan_round: int,
+    protection: ProtectionRecord | None = None,
+) -> tuple[tuple[float, int], ...]:
+    """按驱放映射续测唯一公式返回未闭合频点的 ``(frequency, scan_round)`` 计划。
+
+    安全门与 ``DriverPowerMappingService._plan_resume`` 必须共用本函数：
+    未闭合频点沿用冻结计划顺序，新轮次晚于库内所有轮次/点事实、大于 1 的
+    当前进度轮以及保护触发轮次/触发点轮次。全部频点闭合时返回空元组，
+    由调用方按只读发布或拒绝经测量路径重扫处理。
+    """
+    if not isinstance(grid, PlannedMeasurementGrid):
+        raise ResumeContractError("grid 必须是 PlannedMeasurementGrid")
+    round_items = tuple(rounds)
+    point_items = tuple(points)
+    selected = select_driver_mapping_formal_rounds(
+        round_items,
+        point_items,
+        grid,
+        require_all_frequencies=False,
+    )
+    completed_frequencies = {float(frequency) for frequency in selected}
+    incomplete_frequencies = [
+        float(frequency)
+        for frequency in grid.frequencies
+        if float(frequency) not in completed_frequencies
+    ]
+    if not incomplete_frequencies:
+        return ()
+    observed_rounds = [int(item.scan_round) for item in round_items]
+    observed_rounds.extend(int(item.point.scan_round) for item in point_items)
+    progress_round = int(progress_scan_round or 0)
+    if progress_round > 1:
+        observed_rounds.append(progress_round)
+    if protection is not None and protection.triggered:
+        if protection.triggered_round is not None:
+            observed_rounds.append(int(protection.triggered_round))
+        if protection.triggered_point is not None:
+            observed_rounds.append(int(protection.triggered_point.scan_round))
+    next_round = max(observed_rounds, default=0) + 1
+    return tuple(
+        (frequency, next_round + index)
+        for index, frequency in enumerate(incomplete_frequencies)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2931,6 +2989,7 @@ __all__ = [
     "formal_result_schema_for_stage",
     "measurement_type_for_stage",
     "parse_stage_task_id",
+    "plan_driver_mapping_resume_rounds",
     "select_amplifier_formal_rounds",
     "select_amplifier_progress_rounds",
     "select_driver_mapping_formal_rounds",

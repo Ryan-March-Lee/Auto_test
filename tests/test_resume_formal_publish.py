@@ -54,6 +54,7 @@ from application.ports.result_artifacts import (
     ArtifactGenerationRequest,
 )
 from application.ports.stage_result_repository import MeasurementStage
+from application.ports.resume_store import ResumeStoreError
 from application.resume import formal_result_builder, formal_publish_intent
 from application.resume.formal_publish import (
     StageFormalPublishService,
@@ -1842,6 +1843,104 @@ class ProductionEntryArchivalNonePrecheckTests(unittest.TestCase):
         self.assertTrue(any(r["status"] == "registered" for r in intents))
         self.assertFalse(any(r["status"] == "unresolved" for r in intents))
         self.assertTrue((c.layout.run_directory / AMPLIFIER_RESULT_PATH).is_file())
+
+
+class C2PublishPersistenceFailureRecoveryTests(unittest.TestCase):
+    """C2：待发布窗口持久化异常后重启恢复仍只产生唯一正式结果与交付。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_pending_delivery_transition_failure_then_restart_recovers_without_duplicate(self):
+        c = _Container(Path(self._tmp.name))
+        sid = c.build_golden(STAGE_DRIVER_MAPPING)
+        original_transition = c.store.transition_delivery_status
+        state = {"fail_once": True}
+
+        def flaky_transition(request, *args, **kwargs):
+            if (
+                state["fail_once"]
+                and request.target is TaskDeliveryStatus.PENDING_DELIVERY
+                and request.expected_current is TaskDeliveryStatus.PENDING_PUBLISH
+            ):
+                state["fail_once"] = False
+                raise ResumeStoreError(
+                    "injected transient persistence failure",
+                    stage_task_id=request.stage_task_id,
+                    operation="transition_delivery_status",
+                )
+            return original_transition(request, *args, **kwargs)
+
+        with patch.object(
+            c.store, "transition_delivery_status", side_effect=flaky_transition
+        ):
+            first = c.service.publish_and_archive(sid)
+        self.assertFalse(first.success)
+        self.assertEqual(
+            first.delivery_status, TaskDeliveryStatus.PENDING_PUBLISH.value
+        )
+        self.assertEqual(_raw_db_status(c.db_path, sid), "PENDING_PUBLISH")
+        files_after_failure = c.stage_dir_files(STAGE_DRIVER_MAPPING)
+        self.assertEqual(len(files_after_failure), 1)
+        result_bytes = files_after_failure[0].read_bytes()
+        intents_first = c.store.read_publish_intents(sid)
+        self.assertEqual(len(intents_first), 1)
+        self.assertIn(intents_first[0]["status"], ("pending", "registered"))
+        self.assertFalse(
+            any(row["status"] == "unresolved" for row in intents_first)
+        )
+
+        reopened = c.reopen_store()
+        service2 = StageFormalPublishService(
+            runs=c.runs,
+            archival=c.archival,
+            stage_results=c.stage_repo,
+            store=reopened,
+        )
+        second = service2.publish_and_archive(sid)
+        self.assertTrue(second.success, second)
+        self.assertEqual(
+            second.delivery_status, TaskDeliveryStatus.DELIVERED.value
+        )
+        files_after = c.stage_dir_files(STAGE_DRIVER_MAPPING)
+        self.assertEqual(len(files_after), 1)
+        self.assertEqual(files_after[0].read_bytes(), result_bytes)
+        intents_after = reopened.read_publish_intents(sid)
+        self.assertEqual(len(intents_after), 1)
+        self.assertEqual(intents_after[0]["status"], "registered")
+        self.assertFalse(
+            any(row["status"] == "unresolved" for row in intents_after)
+        )
+        manifest = c.runs.load_manifest(c.run_id)
+        self.assertIsNotNone(manifest.stage(STAGE_DRIVER_MAPPING).result)
+        completed_artifacts = [
+            item
+            for item in manifest.artifacts
+            if item.source_result is not None
+            and item.status is ArtifactStatus.COMPLETED
+        ]
+        self.assertEqual(
+            {item.kind for item in completed_artifacts},
+            {ArtifactKind.CSV, ArtifactKind.REPORT},
+        )
+        # 已交付后再次调用（含新实例）幂等，不再产生第二份正文或改写原文件。
+        service3 = StageFormalPublishService(
+            runs=c.runs,
+            archival=c.archival,
+            stage_results=c.stage_repo,
+            store=c.reopen_store(),
+        )
+        third = service3.publish_and_archive(sid)
+        self.assertTrue(third.success, third)
+        self.assertEqual(c.stage_dir_files(STAGE_DRIVER_MAPPING), files_after)
+        self.assertEqual(
+            len(c.store.read_publish_intents(sid)), 1
+        )
+        self.assertEqual(
+            c.store.read_summary(sid).delivery_status,
+            TaskDeliveryStatus.DELIVERED,
+        )
 
 
 def _raw_db_status(db_path: Path, sid: str) -> str | None:

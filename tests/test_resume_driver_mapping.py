@@ -48,6 +48,7 @@ from application.ports.stage_result_repository import (
     StageResultReference,
 )
 from application.resume.checkpoint import PointCommitAdapter
+from application.resume.safety_gate import ResumeSafetyGate, ResumeSafetyGateError
 from domain.resume.models import (
     POINT_KIND_DRIVER_RAW,
     POINT_KIND_TARGET,
@@ -56,6 +57,7 @@ from domain.resume.models import (
     DeliveryFacts,
     LogicalPointIdentity,
     PlannedMeasurementGrid,
+    ProtectionRecord,
     ScanRound,
     ScanRoundStatus,
     StageTaskIdentity,
@@ -3284,6 +3286,263 @@ class DriverMappingResumeCriterionTests(_TempStoreMixin, unittest.TestCase):
                     store.read_summary(sid).delivery_status
                 ),
             )
+
+
+class DriverMappingC2AlignmentTests(_TempStoreMixin, unittest.TestCase):
+    """C2：安全门起点推导与服务真实计划共享同一轮次公式。"""
+
+    def test_c2_safety_gate_start_round_matches_service_plan_on_old_archive(self):
+        store = self._open_store()
+        sid, grid = _make_task(
+            store, frequencies=(1.0,), targets=(-20.0, -19.0)
+        )
+        _commit_driver_round_frequency(
+            store,
+            sid,
+            grid,
+            scan_round=4,
+            status=ScanRoundStatus.IN_PROGRESS,
+            frequency=1.0,
+            include_raw=True,
+            include_targets=True,
+            close_round=False,
+        )
+        with store._transaction() as connection:
+            connection.execute(
+                "DELETE FROM scan_rounds WHERE stage_task_id = ? AND scan_round = 4",
+                (sid,),
+            )
+        summary = store.read_summary(sid)
+        self.assertEqual(summary.progress.scan_round, 4)
+        service, _ = _build_service(store, sid, grid, _RecordingInstrument())
+        plan = service._plan_resume()
+        self.assertEqual(plan.mode, "run")
+        service_round = plan.frequency_rounds[0][1]
+        self.assertEqual(service_round, 5)
+        start = ResumeSafetyGate._compute_service_aligned_start(
+            sid, "driver_mapping", store, summary, grid
+        )
+        self.assertIsNotNone(start)
+        self.assertEqual(start.scan_round, service_round)
+        self.assertEqual(start.frequency_ghz, 1.0)
+        self.assertEqual(start.target_input_dbm, -20.0)
+        self.assertEqual(start.reason, "unfinished_frequency_group")
+
+        # 进度轮 > 1 但库内无点/轮次行时，服务与安全门仍一致从进度轮之后开新轮。
+        replay_dir = Path(self._tmp.name) / "progress_only"
+        replay_dir.mkdir()
+        store2 = SqliteResumeStore.for_production(replay_dir / "resume.sqlite3")
+        sid2, grid2 = _make_task(
+            store2, frequencies=(1.0,), targets=(-20.0, -19.0)
+        )
+        _commit_driver_round_frequency(
+            store2,
+            sid2,
+            grid2,
+            scan_round=3,
+            status=ScanRoundStatus.IN_PROGRESS,
+            frequency=1.0,
+            include_raw=True,
+            include_targets=True,
+            close_round=False,
+        )
+        with store2._transaction() as connection:
+            connection.execute(
+                "DELETE FROM points WHERE stage_task_id = ? AND scan_round = 3",
+                (sid2,),
+            )
+            connection.execute(
+                "DELETE FROM scan_rounds WHERE stage_task_id = ? AND scan_round = 3",
+                (sid2,),
+            )
+        summary2 = store2.read_summary(sid2)
+        self.assertEqual(summary2.progress.scan_round, 3)
+        service2, _ = _build_service(store2, sid2, grid2, _RecordingInstrument())
+        service_plan2 = service2._plan_resume()
+        start2 = ResumeSafetyGate._compute_service_aligned_start(
+            sid2, "driver_mapping", store2, summary2, grid2
+        )
+        self.assertIsNotNone(start2)
+        self.assertEqual(
+            start2.scan_round, service_plan2.frequency_rounds[0][1]
+        )
+        self.assertEqual(start2.scan_round, 4)
+
+    def test_c2_safety_gate_rejects_closed_driver_mapping_for_rescan(self):
+        store = self._open_store()
+        sid, grid = _make_task(
+            store, frequencies=(1.0,), targets=(-20.0,)
+        )
+        _commit_driver_round_frequency(
+            store,
+            sid,
+            grid,
+            scan_round=1,
+            status=ScanRoundStatus.COMPLETED,
+            frequency=1.0,
+            include_raw=True,
+            include_targets=True,
+            close_round=True,
+        )
+        summary = store.read_summary(sid)
+        service, _ = _build_service(store, sid, grid, _RecordingInstrument())
+        self.assertEqual(service._plan_resume().mode, "finalize_existing")
+        with self.assertRaises(ResumeSafetyGateError) as caught:
+            ResumeSafetyGate._compute_service_aligned_start(
+                sid, "driver_mapping", store, summary, grid
+            )
+        self.assertEqual(
+            caught.exception.reason_code, "resume_measurement_complete"
+        )
+
+    def test_c2_protection_rescan_mismatch_or_match_with_service_plan_on_grid_1_2(self):
+        # 1) 网格 (1,2)，触发点在非首个未闭合频点 2.0：服务先测 1.0，安全门必须 fail-closed。
+        store = self._open_store()
+        sid, grid = _make_task(
+            store, frequencies=(1.0, 2.0), targets=(-20.0, -19.0)
+        )
+        trigger_2 = LogicalPointIdentity(
+            stage_task_id=sid,
+            measurement_type="driver_power_mapping",
+            scan_round=1,
+            frequency_ghz=2.0,
+            target_input_dbm=-20.0,
+        )
+        store.save_protection(
+            sid,
+            ProtectionRecord(
+                stage_task_id=sid,
+                triggered=True,
+                active=False,
+                operator_cleared=True,
+                trigger_reason="DUT input power exceeded limit",
+                triggered_round=1,
+                triggered_point=trigger_2,
+                cleared_at=ROUND_ENDED,
+            ),
+        )
+        summary = store.read_summary(sid)
+        service, _ = _build_service(store, sid, grid, _RecordingInstrument())
+        plan = service._plan_resume()
+        self.assertEqual(plan.mode, "run")
+        self.assertEqual(float(plan.frequency_rounds[0][0].ghz), 1.0)
+        self.assertEqual(plan.frequency_rounds[0][1], 2)
+        with self.assertRaises(ResumeSafetyGateError) as caught:
+            ResumeSafetyGate._compute_service_aligned_start(
+                sid, "driver_mapping", store, summary, grid
+            )
+        self.assertEqual(
+            caught.exception.reason_code, "protection_rescan_wrong_start"
+        )
+
+        # 2) 频点 1.0 已闭合，仅 2.0 未闭合且保护触发轮次(4)与点轮次(2)不同：
+        #    安全门起点必须与服务真实计划首测 (2.0, round 5) 完全一致并带首目标。
+        store2 = SqliteResumeStore.for_production(
+            self.db_path.parent / "protection_match.sqlite3"
+        )
+        sid2, grid2 = _make_task(
+            store2, frequencies=(1.0, 2.0), targets=(-20.0, -19.0)
+        )
+        _commit_driver_round_frequency(
+            store2,
+            sid2,
+            grid2,
+            scan_round=1,
+            status=ScanRoundStatus.COMPLETED,
+            frequency=1.0,
+            include_raw=True,
+            include_targets=True,
+            close_round=True,
+        )
+        trigger_2_round2 = LogicalPointIdentity(
+            stage_task_id=sid2,
+            measurement_type="driver_power_mapping",
+            scan_round=2,
+            frequency_ghz=2.0,
+            target_input_dbm=-19.0,
+        )
+        store2.save_protection(
+            sid2,
+            ProtectionRecord(
+                stage_task_id=sid2,
+                triggered=True,
+                active=False,
+                operator_cleared=True,
+                trigger_reason="DUT input power exceeded limit",
+                triggered_round=4,
+                triggered_point=trigger_2_round2,
+                cleared_at=ROUND_ENDED,
+            ),
+        )
+        summary2 = store2.read_summary(sid2)
+        service2, _ = _build_service(
+            store2, sid2, grid2, _RecordingInstrument()
+        )
+        plan2 = service2._plan_resume()
+        self.assertEqual(plan2.mode, "run")
+        self.assertEqual(len(plan2.frequency_rounds), 1)
+        self.assertEqual(float(plan2.frequency_rounds[0][0].ghz), 2.0)
+        self.assertEqual(plan2.frequency_rounds[0][1], 5)
+        start2 = ResumeSafetyGate._compute_service_aligned_start(
+            sid2, "driver_mapping", store2, summary2, grid2
+        )
+        self.assertIsNotNone(start2)
+        self.assertEqual(start2.reason, "protection_rescan")
+        self.assertEqual(float(start2.frequency_ghz), 2.0)
+        self.assertEqual(start2.scan_round, plan2.frequency_rounds[0][1])
+        self.assertEqual(float(start2.target_input_dbm), -20.0)
+
+        # 3) 全部频点闭合且存在已清除 protection：安全门拒绝经测量路径重扫，
+        #    服务实际只返回 finalize_existing（发布/收敛路径可继续）。
+        store3 = SqliteResumeStore.for_production(
+            self.db_path.parent / "protection_closed.sqlite3"
+        )
+        sid3, grid3 = _make_task(
+            store3, frequencies=(1.0, 2.0), targets=(-20.0, -19.0)
+        )
+        for frequency in (1.0, 2.0):
+            _commit_driver_round_frequency(
+                store3,
+                sid3,
+                grid3,
+                scan_round=1,
+                status=ScanRoundStatus.COMPLETED,
+                frequency=frequency,
+                include_raw=True,
+                include_targets=True,
+            )
+        trigger_closed = LogicalPointIdentity(
+            stage_task_id=sid3,
+            measurement_type="driver_power_mapping",
+            scan_round=2,
+            frequency_ghz=1.0,
+            target_input_dbm=-20.0,
+        )
+        store3.save_protection(
+            sid3,
+            ProtectionRecord(
+                stage_task_id=sid3,
+                triggered=True,
+                active=False,
+                operator_cleared=True,
+                trigger_reason="DUT input power exceeded limit",
+                triggered_round=2,
+                triggered_point=trigger_closed,
+                cleared_at=ROUND_ENDED,
+            ),
+        )
+        summary3 = store3.read_summary(sid3)
+        service3, _ = _build_service(
+            store3, sid3, grid3, _RecordingInstrument()
+        )
+        self.assertEqual(service3._plan_resume().mode, "finalize_existing")
+        with self.assertRaises(ResumeSafetyGateError) as caught3:
+            ResumeSafetyGate._compute_service_aligned_start(
+                sid3, "driver_mapping", store3, summary3, grid3
+            )
+        self.assertEqual(
+            caught3.exception.reason_code, "resume_measurement_complete"
+        )
 
 
 if __name__ == "__main__":

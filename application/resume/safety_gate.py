@@ -96,7 +96,7 @@ from domain.resume.models import (
     StageTaskIdentity,
     TaskDeliveryStatus,
     parse_stage_task_id,
-    select_driver_mapping_formal_rounds,
+    plan_driver_mapping_resume_rounds,
 )
 from domain.run.models import HARDWARE_CONFIG_INPUT_PATH, generate_run_id
 
@@ -1458,18 +1458,64 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
 
         target_store = lease.store
         self._emit_probe("safety_check_begin", lease, sid)
-        summary = target_store.read_summary(sid)
-        detail = target_store.load_task(sid)
+        try:
+            summary = target_store.read_summary(sid)
+            detail = target_store.load_task(sid)
+        except ResumeOwnershipError:
+            raise
+        except ResumeStoreError as error:
+            # 损坏/不可读断点不得交给后续起点推导静默回退；在请求端口前失败关闭。
+            raise ResumeSafetyGateError(
+                f"续测安全检查读取存档失败，已保留存档并拒绝继续: {error}",
+                stage_task_id=sid,
+                reason_code="resume_store_unreadable",
+                blocking_reasons=("resume_store_unreadable",),
+            ) from error
+        except (
+            ResumeContractError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            AttributeError,
+            OverflowError,
+        ) as error:
+            # 存储反序列化/构造 domain 对象时的契约或输入异常同样在端口创建前 fail-closed。
+            raise ResumeSafetyGateError(
+                "续测安全检查读取存档时反序列化/契约校验失败，已保留存档并拒绝继续: "
+                f"{type(error).__name__}: {error}",
+                stage_task_id=sid,
+                reason_code="resume_store_unreadable",
+                blocking_reasons=("resume_store_unreadable",),
+            ) from error
         self._require_lease_still_held(lease)
 
         try:
             config_doc = target_store.read_frozen_document(sid, FrozenDocumentKind.CONFIG)
+        except ResumeOwnershipError:
+            raise
         except ResumeStoreError as error:
             raise ResumeSafetyGateError(
                 f"冻结配置正文不可用，拒绝继续并保留存档: {error}",
                 stage_task_id=sid,
                 reason_code="safety_check_failed",
                 blocking_reasons=("frozen_config_missing",),
+            ) from error
+        except (
+            ResumeContractError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            AttributeError,
+            OverflowError,
+        ) as error:
+            raise ResumeSafetyGateError(
+                "冻结配置正文读取时契约/输入校验失败，拒绝继续并保留存档: "
+                f"{type(error).__name__}: {error}",
+                stage_task_id=sid,
+                reason_code="resume_store_unreadable",
+                blocking_reasons=("resume_store_unreadable",),
             ) from error
         self._decode_config_payload(config_doc)
 
@@ -1482,7 +1528,18 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
         if cal_ref is not None or summary_cal_sha is not None:
             try:
                 cal_doc = target_store.read_frozen_document(sid, FrozenDocumentKind.CALIBRATION)
-            except ResumeStoreError:
+            except ResumeOwnershipError:
+                raise
+            except (
+                ResumeStoreError,
+                ResumeContractError,
+                ValueError,
+                TypeError,
+                KeyError,
+                IndexError,
+                AttributeError,
+                OverflowError,
+            ):
                 cal_doc = None
 
         container_mismatch, _mismatch_reason = self._check_container_config_snapshot(
@@ -1537,6 +1594,31 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
                 blocking_reasons=tuple(getattr(error, "blocking_reasons", ()) or ()) or (str(getattr(error, "reason_code", "safety_check_failed")),),
                 report=report,
             ) from error
+        except ResumeStoreError as error:
+            raise ResumeSafetyGateError(
+                f"租约内状态重检读取存档失败，已保留存档并拒绝继续: {error}",
+                stage_task_id=sid,
+                reason_code="resume_store_unreadable",
+                blocking_reasons=("resume_store_unreadable",),
+                report=report,
+            ) from error
+        except (
+            ResumeContractError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            AttributeError,
+            OverflowError,
+        ) as error:
+            raise ResumeSafetyGateError(
+                "租约内状态重检起点/存档契约校验失败，已保留存档并拒绝继续: "
+                f"{type(error).__name__}: {error}",
+                stage_task_id=sid,
+                reason_code="resume_start_state_invalid",
+                blocking_reasons=("resume_start_state_invalid",),
+                report=report,
+            ) from error
         self._require_lease_still_held(lease)
         self._emit_probe("lease_recheck", lease, sid, {"start": start})
 
@@ -1549,6 +1631,11 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
                 or start.frequency_ghz != triggered.frequency_ghz
                 or start.scan_round <= int(protection.triggered_round or 0)
                 or (grid is not None and stage == "amplifier" and start.power_dbm != grid.power_points_dbm[0])
+                or (
+                    grid is not None
+                    and stage == "driver_mapping"
+                    and start.target_input_dbm != float(grid.target_inputs_dbm[0])
+                )
             ):
                 raise ResumeSafetyGateError(
                     "保护重扫起点不满足触发频点首计划功率点新轮次约束，拒绝继续",
@@ -1899,71 +1986,155 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
             return None, cleanup_result
         return cleanup_result, None
 
-    @staticmethod
+    @classmethod
     def _compute_service_aligned_start(
+        cls,
         sid: str,
         stage: str,
         target_store: Any,
         summary: Any,
         grid: PlannedMeasurementGrid,
     ) -> ResumeStartPosition | None:
-        """按各阶段服务真实续测计划推导首扫起点（供 ``resume_in_active_lease`` 状态机复核）。"""
+        """按各阶段服务真实续测计划推导首扫起点（供 ``resume_in_active_lease`` 状态机复核）。
+
+        损坏/不可推导的断点不得静默回退到旧进度标记：在创建端口前抛出
+        ``ResumeSafetyGateError`` 失败关闭并保留原档。
+        """
         try:
             if stage == "driver_mapping":
                 detail = target_store.load_task(sid)
-                selected = select_driver_mapping_formal_rounds(
+                if not tuple(grid.target_inputs_dbm):
+                    raise ResumeSafetyGateError(
+                        "驱放映射冻结网格缺少目标输入功率，无法推导安全续测起点",
+                        stage_task_id=sid,
+                        reason_code="resume_start_state_invalid",
+                        blocking_reasons=("resume_start_state_invalid",),
+                    )
+                protection = summary.protection
+                # 唯一公式：与服务 _plan_resume 共用同一函数，涵盖未闭合频点顺序、
+                # 轮次/点事实、>1 进度轮与保护触发轮次，避免起点与服务实际首测漂移。
+                service_frequency_rounds = plan_driver_mapping_resume_rounds(
                     detail.rounds,
                     detail.points,
                     grid,
-                    require_all_frequencies=False,
+                    progress_scan_round=int(summary.progress.scan_round),
+                    protection=protection,
                 )
-                completed_freqs = {float(freq) for freq in selected.keys()}
-                incomplete_freqs = [
-                    float(freq) for freq in grid.frequencies if float(freq) not in completed_freqs
-                ]
-                if not incomplete_freqs or not grid.target_inputs_dbm:
-                    return None
-                # 与服务 _plan_resume 一致：取库内已登记扫描轮次最大值 + 1。
-                next_round = max(
-                    [int(item.scan_round) for item in detail.rounds] + [0]
-                ) + 1
-                protection = summary.protection
-                if protection is not None and protection.triggered and protection.operator_cleared:
+                if protection is not None and (
+                    protection.active or protection.blocks_resume
+                ):
+                    raise ResumeSafetyGateError(
+                        "功率保护仍有效，禁止经显式继续路径启动驱放映射测量",
+                        stage_task_id=sid,
+                        reason_code="protection_active",
+                        blocking_reasons=("protection_active",),
+                    )
+                if (
+                    protection is not None
+                    and protection.triggered
+                    and not protection.operator_cleared
+                ):
+                    raise ResumeSafetyGateError(
+                        "功率保护触发记录尚未由操作者明确清除，拒绝继续并保留存档",
+                        stage_task_id=sid,
+                        reason_code="protection_not_cleared_by_operator",
+                        blocking_reasons=("protection_not_cleared_by_operator",),
+                    )
+                # 全部频点闭合（即使存在已清除保护记录）只能走正式发布/仅发布合法路径；
+                # 不得经测量继续路径重扫，服务此时实际计划为 finalize_existing/complete_existing。
+                if not service_frequency_rounds:
+                    raise ResumeSafetyGateError(
+                        "驱放映射全部频点已闭合，不得经测量继续路径重扫；仅允许正式发布/仅发布恢复",
+                        stage_task_id=sid,
+                        reason_code="resume_measurement_complete",
+                        blocking_reasons=("resume_measurement_complete",),
+                    )
+                delivery_status = getattr(summary, "delivery_status", None)
+                if (
+                    delivery_status is not None
+                    and delivery_status is not TaskDeliveryStatus.MEASURING
+                ):
+                    # 服务 _plan_resume 在非 MEASURING 时会转完成/发布或直接拒绝，
+                    # 不会进入待测频点计划；安全门不得在端口创建前放行测量路径。
+                    raise ResumeSafetyGateError(
+                        "驱放映射存档交付状态不可经测量路径继续，服务不会执行未闭合频点计划",
+                        stage_task_id=sid,
+                        reason_code="resume_start_state_invalid",
+                        blocking_reasons=("resume_start_state_invalid",),
+                    )
+                service_first_frequency, service_first_round = (
+                    service_frequency_rounds[0]
+                )
+                next_round = service_first_round
+                pending_count = len(service_frequency_rounds)
+                if next_round + pending_count - 1 > 2**63 - 1:
+                    raise ResumeSafetyGateError(
+                        "驱放映射续测扫描轮次已达到可持久化上限，拒绝启动硬件动作",
+                        stage_task_id=sid,
+                        reason_code="resume_start_state_invalid",
+                        blocking_reasons=("resume_start_state_invalid",),
+                    )
+                if (
+                    protection is not None
+                    and protection.triggered
+                    and protection.operator_cleared
+                ):
                     triggered = protection.triggered_point
-                    if (
-                        triggered is not None
-                        and triggered.frequency_ghz == incomplete_freqs[0]
-                        and not protection.blocks_resume
-                    ):
-                        next_round = max(
-                            next_round,
-                            int(protection.triggered_round or 0) + 1,
-                            int(triggered.scan_round) + 1,
-                        )
-                        return ResumeStartPosition(
+                    if triggered is None or protection.triggered_round is None:
+                        raise ResumeSafetyGateError(
+                            "保护记录缺少触发点或触发轮次，无法安全推导保护重扫起点",
                             stage_task_id=sid,
-                            stage=stage,
-                            scan_round=next_round,
-                            path=None,
-                            frequency_ghz=incomplete_freqs[0],
-                            power_dbm=None,
-                            target_input_dbm=float(grid.target_inputs_dbm[0]),
-                            reason="protection_rescan",
+                            reason_code="protection_record_invalid",
+                            blocking_reasons=("protection_record_invalid",),
                         )
-                    return None
+                    triggered_frequency = float(triggered.frequency_ghz)
+                    if triggered_frequency not in {
+                        float(freq) for freq in grid.frequencies
+                    }:
+                        raise ResumeSafetyGateError(
+                            "保护触发频点不在冻结计划网格内，无法安全推导保护重扫起点",
+                            stage_task_id=sid,
+                            reason_code="protection_rescan_wrong_start",
+                            blocking_reasons=("protection_rescan_wrong_start",),
+                        )
+                    # 仅当服务实际计划的首个(频点, 轮次)与触发频点新轮完全一致才放行；
+                    # 例如触发点位于非首个未闭合频点时服务会先测前序频点，必须 fail-closed。
+                    if (
+                        float(service_first_frequency) != triggered_frequency
+                        or int(service_first_round) != int(next_round)
+                        or int(next_round) <= int(protection.triggered_round)
+                        or int(next_round) <= int(triggered.scan_round)
+                    ):
+                        raise ResumeSafetyGateError(
+                            "保护重扫起点与服务实际下一首测频点/轮次不一致，拒绝继续并保留存档",
+                            stage_task_id=sid,
+                            reason_code="protection_rescan_wrong_start",
+                            blocking_reasons=("protection_rescan_wrong_start",),
+                        )
+                    return ResumeStartPosition(
+                        stage_task_id=sid,
+                        stage=stage,
+                        scan_round=next_round,
+                        path=None,
+                        frequency_ghz=service_first_frequency,
+                        power_dbm=None,
+                        target_input_dbm=float(grid.target_inputs_dbm[0]),
+                        reason="protection_rescan",
+                    )
                 return ResumeStartPosition(
                     stage_task_id=sid,
                     stage=stage,
                     scan_round=next_round,
                     path=None,
-                    frequency_ghz=incomplete_freqs[0],
+                    frequency_ghz=service_first_frequency,
                     power_dbm=None,
                     target_input_dbm=float(grid.target_inputs_dbm[0]),
                     reason="unfinished_frequency_group",
                 )
             if stage == "amplifier" and grid.power_points_dbm:
                 detail = target_store.load_task(sid)
-                progress_round = int(target_store.read_progress(sid).scan_round)
+                progress = target_store.read_progress(sid)
+                progress_round = int(progress.scan_round)
                 max_known_round = max(
                     [int(item.scan_round) for item in detail.rounds]
                     + [int(item.point.scan_round) for item in detail.points]
@@ -1990,17 +2161,21 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
                             target_input_dbm=None,
                             reason="protection_rescan",
                         )
-                    return None
                 closed_progress = {
                     float(value)
-                    for value in target_store.read_progress(sid).valid_frequencies
+                    for value in progress.valid_frequencies
                     if float(value) in {float(f) for f in grid.frequencies}
                 }
                 pending = [
                     float(freq) for freq in grid.frequencies if float(freq) not in closed_progress
                 ]
                 if not pending:
-                    return None
+                    raise ResumeSafetyGateError(
+                        "主功放计划频点已闭合，不得经测量继续路径重扫；仅允许正式发布/仅发布恢复",
+                        stage_task_id=sid,
+                        reason_code="resume_measurement_complete",
+                        blocking_reasons=("resume_measurement_complete",),
+                    )
                 return ResumeStartPosition(
                     stage_task_id=sid,
                     stage=stage,
@@ -2011,8 +2186,33 @@ class ResumeSafetyGate(ResumeSafetyCheckPort):
                     target_input_dbm=None,
                     reason="unfinished_frequency",
                 )
-        except builtins.Exception:
-            return None
+        except ResumeSafetyGateError:
+            raise
+        except ResumeOwnershipError:
+            raise
+        except ResumeStoreError as error:
+            raise ResumeSafetyGateError(
+                f"续测起点推导读取存档失败，已保留存档并拒绝继续: {error}",
+                stage_task_id=sid,
+                reason_code="resume_start_state_invalid",
+                blocking_reasons=("resume_start_state_invalid",),
+            ) from error
+        except (
+            ResumeContractError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            AttributeError,
+            OverflowError,
+        ) as error:
+            raise ResumeSafetyGateError(
+                "续测起点推导失败，断点状态不完整或损坏，已保留存档并拒绝继续: "
+                f"{type(error).__name__}: {error}",
+                stage_task_id=sid,
+                reason_code="resume_start_state_invalid",
+                blocking_reasons=("resume_start_state_invalid",),
+            ) from error
         return None
 
     def _acquire_session(

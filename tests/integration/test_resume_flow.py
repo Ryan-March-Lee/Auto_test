@@ -27,8 +27,10 @@ import importlib
 import importlib.util
 import inspect
 import json
+import math
 import multiprocessing
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -37,6 +39,8 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import fields, is_dataclass
+from enum import Enum
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -77,6 +81,201 @@ def _child_publish_crash(root_str: str, run_id: str, sid: str, stage: str, phase
             os._exit(7)
 
     publish_formal_result(store, repo, recorder, stage, sid, None, hook=hook)
+    os._exit(99)
+
+
+def _child_publish_force_kill(
+    root_str: str,
+    run_id: str,
+    sid: str,
+    stage: str,
+    phase: str,
+    ready_str: str,
+    log_str: str,
+) -> None:
+    """在指定发布 hook 阶段持久化后写 ready 并挂起，等待父进程真正强杀。"""
+    from application.resume.formal_publish_intent import publish_formal_result
+    from infrastructure.filesystem.paths import PathService
+    from infrastructure.persistence.run_repository import RunRepository
+    from infrastructure.persistence.stage_result_repository import FileStageResultRepository
+    from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+    from application.run_stages import RunStageRecorder
+
+    root = Path(root_str)
+    log_path = Path(log_str)
+    ready_path = Path(ready_str)
+
+    def log(event: str, **payload: Any) -> None:
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {"event": event, **payload},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    default=str,
+                )
+                + "\n"
+            )
+
+    log("child_start", pid=os.getpid(), phase=phase, sid=sid, stage=stage)
+    repo = FileStageResultRepository(paths=PathService(root))
+    runs_repo = RunRepository(root=root / "runs")
+    layout = runs_repo.layout(run_id)
+    store = SqliteResumeStore(
+        layout.resume_store_path, create_schema=False, journal_mode="WAL"
+    )
+    keeper = sqlite3.connect(
+        str(layout.resume_store_path), isolation_level=None
+    )
+    keeper.execute("PRAGMA journal_mode=WAL")
+    keeper.execute("PRAGMA wal_autocheckpoint=0")
+    recorder = RunStageRecorder(runs_repo, run_id, stage_results=repo)
+
+    def hook(current_phase: str, context: Mapping[str, Any]) -> None:
+        if current_phase != phase:
+            return
+        payload = {
+            "event": "hook_ready",
+            "pid": os.getpid(),
+            "phase": current_phase,
+            "sid": context.get("stage_task_id"),
+            "rule": context.get("rule"),
+            "window": context.get("window"),
+        }
+        log("hook_ready", **{k: v for k, v in payload.items() if k != "event"})
+        temporary = ready_path.with_name(ready_path.name + ".tmp")
+        temporary.write_text(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True),
+            encoding="utf-8",
+        )
+        temporary.replace(ready_path)
+        while True:
+            time.sleep(0.05)
+
+    try:
+        publish_formal_result(store, repo, recorder, stage, sid, None, hook=hook)
+    except BaseException as error:  # pragma: no cover - 协议失败时保留日志
+        log(
+            "child_error",
+            error_type=type(error).__name__,
+            message=str(error),
+        )
+        os._exit(89)
+    os._exit(99)
+
+
+def _child_driver_mapping_force_kill(
+    db_path_str: str,
+    ready_str: str,
+    log_str: str,
+    scenario: str,
+    sid: str,
+    frequencies: list[float],
+    targets: list[float],
+) -> None:
+    """在驱动映射指定持久化窄窗口提交后挂起，等待父进程真正强杀。"""
+    from domain.resume.models import (
+        POINT_KIND_DRIVER_RAW,
+        POINT_KIND_TARGET,
+        PlannedMeasurementGrid,
+        ScanRoundStatus,
+    )
+    from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+    from tests.test_resume_driver_mapping import _RecordingInstrument, _build_service
+
+    ready_path = Path(ready_str)
+    log_path = Path(log_str)
+    db_path = Path(db_path_str)
+
+    def log(event: str, **payload: Any) -> None:
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {"event": event, **payload},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    default=str,
+                )
+                + "\n"
+            )
+
+    log("child_start", pid=os.getpid(), scenario=scenario, sid=sid)
+    store = SqliteResumeStore.for_production(db_path, create_schema=False)
+    # 保持一个关闭自动 checkpoint 的连接存活到被强杀：避免逐事务连接关闭时把 WAL
+    # 合并/清除，确保父进程强杀后存在可重放的未 checkpoint WAL 窗口。
+    keeper = sqlite3.connect(str(db_path), isolation_level=None)
+    keeper.execute("PRAGMA journal_mode=WAL")
+    keeper.execute("PRAGMA wal_autocheckpoint=0")
+    grid = PlannedMeasurementGrid(
+        stage_task_id=sid,
+        stage="driver_mapping",
+        frequencies=tuple(float(item) for item in frequencies),
+        target_inputs_dbm=tuple(float(item) for item in targets),
+    )
+    instrument = _RecordingInstrument(lambda _frequency, source: source + 1.0)
+    service, _adapter = _build_service(store, sid, grid, instrument)
+    original_commit = SqliteResumeStore.commit_point
+    state = {"paused": False}
+
+    def point_commit(self_store, stage_task_id, point, **kwargs):
+        result = original_commit(self_store, stage_task_id, point, **kwargs)
+        kind = point.point.kind
+        scan_round = kwargs.get("scan_round")
+        should_pause = False
+        if scenario == "after_raw_commit" and kind == POINT_KIND_DRIVER_RAW:
+            should_pause = True
+        elif scenario == "after_target_hit" and kind == POINT_KIND_TARGET:
+            should_pause = True
+        elif scenario == "after_round_closed" and kind == POINT_KIND_TARGET:
+            should_pause = bool(
+                scan_round is not None
+                and getattr(scan_round, "status", None) is ScanRoundStatus.COMPLETED
+            )
+        if should_pause and not state["paused"]:
+            state["paused"] = True
+            payload = {
+                "event": "commit_ready",
+                "pid": os.getpid(),
+                "scenario": scenario,
+                "sid": stage_task_id,
+                "kind": kind,
+                "scan_round": point.point.scan_round,
+                "scan_status": str(getattr(scan_round, "status", None)),
+                "operations": _c2_json_value(instrument.operations),
+                "measurements": _c2_json_value(instrument.measurements),
+                "measured_frequencies": _c2_json_value(
+                    instrument.measured_frequencies
+                ),
+                "frequency_counts": {
+                    str(key): value
+                    for key, value in sorted(instrument.frequency_counts.items())
+                },
+                "rf_on_calls": instrument.rf_on_calls,
+                "rf_off_calls": instrument.rf_off_calls,
+                "driver_off_calls": instrument.driver_off_calls,
+                "cleanup_calls": instrument.cleanup_calls,
+            }
+            log("commit_ready", **{k: v for k, v in payload.items() if k != "event"})
+            temporary = ready_path.with_name(ready_path.name + ".tmp")
+            temporary.write_text(
+                json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str),
+                encoding="utf-8",
+            )
+            temporary.replace(ready_path)
+            while True:
+                time.sleep(0.05)
+        return result
+
+    SqliteResumeStore.commit_point = point_commit
+    try:
+        service.run()
+    except BaseException as error:  # pragma: no cover - 协议失败时保留日志
+        log(
+            "child_error",
+            error_type=type(error).__name__,
+            message=str(error),
+        )
+        os._exit(89)
     os._exit(99)
 
 
@@ -405,6 +604,362 @@ class _A1EvidenceLog:
         if self.path is None:
             return Path(tempfile.gettempdir()) / name
         return self.path.parent / f"{self.path.stem}__{name}"
+
+
+def _c2_json_value(value: Any) -> Any:
+    if isinstance(value, Enum):
+        return _c2_json_value(value.value)
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else repr(value)
+    if isinstance(value, (bytes, bytearray)):
+        data = bytes(value)
+        return {
+            "bytes_size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+    if isinstance(value, Path):
+        return value.as_posix()
+    if isinstance(value, Mapping):
+        return {str(key): _c2_json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_c2_json_value(item) for item in value]
+    if is_dataclass(value) and not isinstance(value, type):
+        return {
+            field.name: _c2_json_value(getattr(value, field.name))
+            for field in fields(value)
+        }
+    to_dict = getattr(value, "to_dict", None)
+    if callable(to_dict):
+        return _c2_json_value(to_dict())
+    return repr(value)
+
+
+C2_EVIDENCE_ENV = "AUTO_TEST_C2_EVIDENCE_DIR"
+_C2_SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_C2_FORBIDDEN_COMPONENTS = frozenset(
+    {"runs", "test_results", "simulation_resume", "presentation"}
+)
+
+
+def _resolve_c2_evidence_directory() -> Path | None:
+    """默认关闭；仅在显式配置 artifacts 内安全隔离目录时启用 C2 证据导出。"""
+    raw = os.environ.get(C2_EVIDENCE_ENV)
+    if raw is None:
+        return None
+    if not raw.strip():
+        raise ValueError(f"{C2_EVIDENCE_ENV} 不能为空")
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        raise ValueError(
+            f"{C2_EVIDENCE_ENV} 必须是绝对路径，拒绝相对路径: {raw!r}"
+        )
+    repo_root = ROOT.resolve()
+    artifacts_lexical = repo_root / "artifacts"
+    artifacts_root = artifacts_lexical.resolve()
+    if artifacts_lexical.is_symlink() or artifacts_root.is_symlink():
+        raise ValueError("artifacts 证据根目录不得是符号链接")
+    resolved = candidate.resolve(strict=False)
+    try:
+        relative_to_root = resolved.relative_to(repo_root)
+    except ValueError as error:
+        raise ValueError(
+            f"{C2_EVIDENCE_ENV} 必须位于仓库根内，拒绝越界路径: {resolved}"
+        ) from error
+    if not relative_to_root.parts:
+        raise ValueError(f"{C2_EVIDENCE_ENV} 不能指向仓库根目录")
+    if any(
+        part in _C2_FORBIDDEN_COMPONENTS for part in relative_to_root.parts
+    ):
+        raise ValueError(
+            f"{C2_EVIDENCE_ENV} 不得指向 UI/业务运行目录: {resolved}"
+        )
+    lexical = Path(os.path.abspath(raw))
+    try:
+        lexical_relative = lexical.relative_to(artifacts_lexical)
+    except ValueError as error:
+        raise ValueError(
+            f"{C2_EVIDENCE_ENV} 必须位于 Git 忽略的 artifacts 隔离目录内: {resolved}"
+        ) from error
+    if not lexical_relative.parts:
+        raise ValueError(f"{C2_EVIDENCE_ENV} 不能直接使用 artifacts 根目录")
+    if any(part in _C2_FORBIDDEN_COMPONENTS for part in lexical_relative.parts):
+        raise ValueError(
+            f"{C2_EVIDENCE_ENV} 不得指向 UI/业务运行目录: {resolved}"
+        )
+    probe = artifacts_lexical
+    for part in lexical_relative.parts:
+        probe = probe / part
+        if probe.is_symlink():
+            raise ValueError(
+                f"{C2_EVIDENCE_ENV} 路径不得包含符号链接组件: {probe}"
+            )
+    try:
+        resolved.relative_to(artifacts_root)
+    except ValueError as error:
+        raise ValueError(
+            f"{C2_EVIDENCE_ENV} 解析后越出 artifacts 隔离目录: {resolved}"
+        ) from error
+    if resolved == artifacts_root:
+        raise ValueError(f"{C2_EVIDENCE_ENV} 不能直接使用 artifacts 根目录")
+    if resolved.exists() and (resolved.is_symlink() or not resolved.is_dir()):
+        raise ValueError(f"{C2_EVIDENCE_ENV} 目标必须是非链接目录: {resolved}")
+    return resolved
+
+
+class _C2EvidenceRecorder:
+    """C2 opt-in 证据导出：原始文件快照/哈希、端口顺序、发布观察与子进程日志。"""
+
+    def __init__(self, root: Path, case: str, *, test: str, scenario: dict):
+        if not _C2_SAFE_NAME.fullmatch(case):
+            raise ValueError(f"非法 C2 证据用例名: {case!r}")
+        self.root = root
+        self.case = case
+        self.directory = root / case
+        if self.directory.is_symlink():
+            raise ValueError(f"C2 证据用例目录不得是符号链接: {self.directory}")
+        if self.directory.exists() and not self.directory.is_dir():
+            raise ValueError(f"C2 证据用例路径不是目录: {self.directory}")
+        self.directory.mkdir(parents=True, exist_ok=True)
+        if not self.directory.resolve().is_relative_to(root):
+            raise ValueError(f"C2 证据用例目录越出隔离目标目录: {self.directory}")
+        self._data: dict[str, Any] = {
+            "schema_version": "c2-evidence/1",
+            "case": case,
+            "test": test,
+            "scenario": _c2_json_value(scenario),
+            "raw_snapshots": {},
+            "archive_states": {},
+            "port_sequences": {},
+            "publish_observations": [],
+            "process_logs": {},
+            "observations": [],
+        }
+        self._write()
+
+    def _write(self) -> None:
+        target = self.directory / "evidence.json"
+        temporary = self.directory / "evidence.json.tmp"
+        temporary.write_bytes(
+            json.dumps(
+                self._data,
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            ).encode("utf-8")
+        )
+        temporary.replace(target)
+
+    def snapshot_database_files(self, label: str, db_path: Path | str) -> dict:
+        if not _C2_SAFE_NAME.fullmatch(label):
+            raise ValueError(f"非法 C2 快照标签: {label!r}")
+        source_db = Path(db_path)
+        entries: dict[str, Any] = {}
+        for suffix, key, filename in (
+            ("", "main", f"{label}.main.sqlite3"),
+            ("-wal", "wal", f"{label}.wal"),
+            ("-shm", "shm", f"{label}.shm"),
+        ):
+            source = Path(f"{source_db}{suffix}")
+            if not source.is_file():
+                entries[key] = {
+                    "exists": False,
+                    "file": None,
+                    "source_name": source.name,
+                    "sha256": None,
+                    "size_bytes": 0,
+                }
+                continue
+            payload = source.read_bytes()
+            destination = self.directory / filename
+            temporary = self.directory / f".{filename}.tmp"
+            if destination.is_symlink() or temporary.is_symlink():
+                raise ValueError("C2 证据快照目标不得是符号链接")
+            if temporary.exists():
+                temporary.unlink()
+            temporary.write_bytes(payload)
+            temporary.replace(destination)
+            entries[key] = {
+                "exists": True,
+                "file": filename,
+                "source_name": source.name,
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "size_bytes": len(payload),
+            }
+        self._data["raw_snapshots"][label] = entries
+        self._write()
+        return entries
+
+    def record_archive_state(self, label: str, store: Any, sid: str) -> None:
+        if not _C2_SAFE_NAME.fullmatch(label):
+            raise ValueError(f"非法 C2 归档状态标签: {label!r}")
+        detail = store.load_task(sid)
+        summary = store.read_summary(sid)
+        progress = store.read_progress(sid)
+        formal_round = None
+        try:
+            formal_round = _c2_json_value(store.read_formal_result_round(sid))
+        except Exception as error:
+            formal_round = {
+                "available": False,
+                "error_type": type(error).__name__,
+                "reason_code": getattr(error, "reason_code", None),
+            }
+        self._data["archive_states"][label] = {
+            "stage_task_id": sid,
+            "detail": _c2_json_value(detail),
+            "summary": _c2_json_value(summary),
+            "progress": _c2_json_value(progress),
+            "formal_result_round": formal_round,
+        }
+        self._write()
+
+    def record_ports(self, label: str, instrument: Any, *, extra: Mapping[str, Any] | None = None) -> None:
+        if not _C2_SAFE_NAME.fullmatch(label):
+            raise ValueError(f"非法 C2 端口证据标签: {label!r}")
+        measurements = getattr(instrument, "measurements", None)
+        measured_freqs = getattr(
+            instrument, "measured_frequencies", None
+        )
+        if measured_freqs is None:
+            measured_freqs = getattr(instrument, "measured_freqs", None)
+        frequency_counts = getattr(instrument, "frequency_counts", {}) or {}
+        payload: dict[str, Any] = {
+            "operations": _c2_json_value(getattr(instrument, "operations", ())),
+            "events": _c2_json_value(getattr(instrument, "events", ())),
+            "measurements": _c2_json_value(measurements),
+            "first_measurement": (
+                None
+                if not measurements
+                else _c2_json_value(measurements[0])
+            ),
+            "measured_frequencies": _c2_json_value(measured_freqs or []),
+            "frequency_counts": {
+                str(key): value
+                for key, value in sorted(frequency_counts.items())
+            },
+            "rf_on_calls": getattr(instrument, "rf_on_calls", None),
+            "rf_off_calls": getattr(instrument, "rf_off_calls", None),
+            "driver_off_calls": getattr(instrument, "driver_off_calls", None),
+            "cleanup_calls": getattr(instrument, "cleanup_calls", None),
+        }
+        if extra:
+            payload.update(_c2_json_value(extra))
+        self._data["port_sequences"][label] = payload
+        self._write()
+
+    def record_process_log(self, label: str, path: Path | str) -> dict:
+        if not _C2_SAFE_NAME.fullmatch(label):
+            raise ValueError(f"非法 C2 进程日志标签: {label!r}")
+        source = Path(path)
+        if not source.is_file():
+            raise FileNotFoundError(f"临时日志不存在: {source.name}")
+        payload = source.read_bytes()
+        filename = f"{label}.log"
+        destination = self.directory / filename
+        temporary = self.directory / f".{filename}.tmp"
+        if destination.is_symlink() or temporary.is_symlink():
+            raise ValueError("C2 进程日志目标不得是符号链接")
+        if temporary.exists():
+            temporary.unlink()
+        temporary.write_bytes(payload)
+        temporary.replace(destination)
+        metadata = {
+            "file": filename,
+            "source_name": source.name,
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "size_bytes": len(payload),
+            "text": payload.decode("utf-8", errors="replace"),
+        }
+        self._data["process_logs"][label] = metadata
+        self._write()
+        return metadata
+
+    def observe(self, step: str, **details: Any) -> None:
+        self._data["observations"].append(
+            {
+                "seq": len(self._data["observations"]) + 1,
+                "step": step,
+                "details": _c2_json_value(details),
+            }
+        )
+        self._write()
+
+    def observe_publish(self, step: str, **details: Any) -> None:
+        self._data["publish_observations"].append(
+            {
+                "seq": len(self._data["publish_observations"]) + 1,
+                "step": step,
+                "details": _c2_json_value(details),
+            }
+        )
+        self._write()
+
+
+def _c2_evidence(case: str, *, test: str, scenario: dict):
+    root = _resolve_c2_evidence_directory()
+    if root is None:
+        return None
+    return _C2EvidenceRecorder(root, case, test=test, scenario=scenario)
+
+
+def _c2_copy_sqlite_bundle(db_path: Path, destination_dir: Path) -> tuple[Path, dict[str, Any]]:
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    entries: dict[str, Any] = {}
+    for suffix in ("", "-wal", "-shm"):
+        source = Path(f"{db_path}{suffix}")
+        if not source.is_file():
+            continue
+        target = destination_dir / source.name
+        payload = source.read_bytes()
+        target.write_bytes(payload)
+        entries[suffix] = {
+            "file": target.name,
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "size_bytes": len(payload),
+        }
+    return destination_dir / Path(db_path).name, entries
+
+
+def _run_child_and_kill_after_ready(
+    test_case: unittest.TestCase,
+    target: Any,
+    args: tuple[Any, ...],
+    ready_path: Path,
+    *,
+    timeout_s: float = 60.0,
+) -> int:
+    """启动独立 spawn 子进程，等待窄窗口 ready 后由父进程真正强杀（非 os._exit）。"""
+    ready_path = Path(ready_path)
+    context = multiprocessing.get_context("spawn")
+    process = context.Process(target=target, args=args)
+    process.start()
+    try:
+        deadline = time.monotonic() + timeout_s
+        while not ready_path.exists():
+            if not process.is_alive():
+                raise AssertionError(
+                    f"强杀替身子进程在 ready 前提前退出，exitcode={process.exitcode}"
+                )
+            if time.monotonic() > deadline:
+                raise AssertionError(
+                    f"强杀替身子进程未在 {timeout_s}s 内到达 ready 窗口"
+                )
+            time.sleep(0.02)
+        time.sleep(0.1)
+        test_case.assertTrue(process.is_alive(), "ready 后子进程应仍停留在窄窗口挂起")
+        process.kill()
+        process.join(timeout=10)
+        test_case.assertFalse(process.is_alive(), "父进程强杀后子进程应已终止")
+        test_case.assertNotEqual(process.exitcode, 0)
+        test_case.assertNotEqual(process.exitcode, 99)
+        return process.exitcode
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=5)
+        process.close()
 
 
 def _a1_file_hashes(path: Path) -> dict[str, Any] | None:
@@ -12386,3 +12941,649 @@ class S51R1ConfirmationScopeAndIdentityIsolationTests(unittest.TestCase):
             self.assertEqual(self._status_only(run_repo2, sid_p), "DELIVERED")
             _assert_completed_csv_report(self, run_repo2, sid_p.split(":", 1)[0], "cable_loss")
             self.assertEqual(cspy2.call_count, 0)
+
+# ---------------------------------------------------------------------------
+# C2：独立进程父进程强杀窄窗口、WAL 可重放恢复与待发布唯一发布
+# ---------------------------------------------------------------------------
+
+
+class C2ProcessForceKillAndDurableRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.base = _temporary_dir(self)
+
+    def test_c2_evidence_directory_is_opt_in_and_rejects_unsafe_paths(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(C2_EVIDENCE_ENV, None)
+            self.assertIsNone(_resolve_c2_evidence_directory())
+        for unsafe in (
+            "",
+            "relative/evidence",
+            str(self.base / "outside"),
+            str(ROOT / "artifacts"),
+            str(ROOT / "artifacts" / "simulation_resume" / "c2"),
+            str(ROOT / "runs" / "c2"),
+            str(ROOT / "test_results" / "c2"),
+        ):
+            with self.subTest(unsafe=unsafe):
+                with patch.dict(
+                    os.environ, {C2_EVIDENCE_ENV: unsafe}, clear=False
+                ):
+                    with self.assertRaises(ValueError):
+                        _resolve_c2_evidence_directory()
+
+    @staticmethod
+    def _round_tuple(round_item: Any) -> tuple[Any, ...]:
+        return (
+            round_item.scan_round,
+            round_item.status.value
+            if hasattr(round_item.status, "value")
+            else str(round_item.status),
+            round_item.started_at,
+            round_item.ended_at,
+            round_item.protection_triggered,
+        )
+
+    def test_driver_mapping_raw_target_round_force_kill_replays_and_recovers(self):
+        from domain.resume.models import (
+            POINT_KIND_DRIVER_RAW,
+            POINT_KIND_TARGET,
+            ScanRoundStatus,
+            TaskDeliveryStatus,
+        )
+        from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+        from tests.test_resume_driver_mapping import (
+            _RecordingInstrument,
+            _build_service,
+            _make_task,
+        )
+
+        targets = (-20.0, -19.0)
+        for scenario in (
+            "after_raw_commit",
+            "after_target_hit",
+            "after_round_closed",
+        ):
+            with self.subTest(scenario=scenario):
+                case_dir = self.base / scenario
+                case_dir.mkdir()
+                db_path = case_dir / "resume.sqlite3"
+                store = SqliteResumeStore.for_production(db_path, create_schema=True)
+                sid, grid = _make_task(
+                    store, frequencies=(1.0,), targets=targets
+                )
+                evidence = _c2_evidence(
+                    f"force_kill_{scenario}",
+                    test="test_driver_mapping_raw_target_round_force_kill_replays_and_recovers",
+                    scenario={
+                        "description": (
+                            "独立子进程在驱动映射持久化窄窗口挂起，父进程强杀后从 WAL/存档恢复；"
+                            "未闭合频点按 B3 新轮重测且旧点只读保留，轮次闭合后仅发布零采点"
+                        ),
+                        "scenario": scenario,
+                        "frequencies": [1.0],
+                        "targets": list(targets),
+                        "child_response": "source + 1.0",
+                        "resume_response": "source + 3.0",
+                        "kill_mechanism": "parent multiprocessing.Process.kill() after ready marker",
+                    },
+                )
+                if evidence is not None:
+                    evidence.snapshot_database_files("before_child", db_path)
+                    evidence.record_archive_state("before_child", store, sid)
+                    evidence.observe("before_child", sid=sid, ready_not_written=True)
+
+                ready_path = case_dir / "ready.json"
+                log_path = case_dir / "child.log"
+                exitcode = _run_child_and_kill_after_ready(
+                    self,
+                    _child_driver_mapping_force_kill,
+                    (
+                        str(db_path),
+                        str(ready_path),
+                        str(log_path),
+                        scenario,
+                        sid,
+                        [1.0],
+                        list(targets),
+                    ),
+                    ready_path,
+                )
+                ready_payload = json.loads(ready_path.read_text(encoding="utf-8"))
+                if evidence is not None:
+                    evidence.record_process_log("child", log_path)
+                    evidence.record_process_log("child_ready", ready_path)
+                    evidence.snapshot_database_files("after_force_kill", db_path)
+                    evidence.observe(
+                        "child_killed",
+                        exitcode=exitcode,
+                        ready=ready_payload,
+                        wal_present=Path(f"{db_path}-wal").is_file(),
+                        wal_size=(
+                            Path(f"{db_path}-wal").stat().st_size
+                            if Path(f"{db_path}-wal").is_file()
+                            else 0
+                        ),
+                    )
+                self.assertTrue(
+                    Path(f"{db_path}-wal").is_file()
+                    and Path(f"{db_path}-wal").stat().st_size > 0,
+                    f"{scenario}: 子进程强杀后应保留未 checkpoint 的 WAL 窗口",
+                )
+                self.assertEqual(
+                    json.loads(
+                        log_path.read_text(encoding="utf-8").splitlines()[-1]
+                    )["event"],
+                    "commit_ready",
+                )
+
+                ro = SqliteResumeStore.for_production(
+                    db_path, read_only=True, create_schema=False
+                )
+                detail_kill = ro.load_task(sid)
+                summary_kill = ro.read_summary(sid)
+                progress_kill = ro.read_progress(sid)
+                self.assertIs(
+                    summary_kill.delivery_status, TaskDeliveryStatus.MEASURING
+                )
+                raw_kill = [
+                    item
+                    for item in detail_kill.points
+                    if item.point.kind == POINT_KIND_DRIVER_RAW
+                ]
+                target_kill = [
+                    item
+                    for item in detail_kill.points
+                    if item.point.kind == POINT_KIND_TARGET
+                ]
+                old_points = [
+                    (
+                        item.point.logical_key,
+                        repr(sorted(dict(item.values).items())),
+                    )
+                    for item in detail_kill.points
+                    if item.point.scan_round == 1
+                ]
+                old_rounds = [
+                    self._round_tuple(item) for item in detail_kill.rounds
+                ]
+                if scenario == "after_raw_commit":
+                    self.assertTrue(raw_kill)
+                    self.assertEqual(target_kill, [])
+                elif scenario == "after_target_hit":
+                    self.assertTrue(raw_kill)
+                    self.assertTrue(target_kill)
+                else:
+                    self.assertEqual(
+                        len(target_kill), len(grid.target_inputs_dbm)
+                    )
+                    self.assertTrue(
+                        any(
+                            item.status is ScanRoundStatus.COMPLETED
+                            for item in detail_kill.rounds
+                        )
+                    )
+                if evidence is not None:
+                    evidence.record_archive_state(
+                        "after_force_kill", ro, sid
+                    )
+                    evidence.record_ports(
+                        "child_before_kill",
+                        _RecordingInstrument(),
+                        extra={"ready_payload": ready_payload},
+                    )
+
+                # 原始 main/wal/shm 复制到新隔离目录，独立重放 WAL 后事实一致。
+                replay_path, replay_bundle = _c2_copy_sqlite_bundle(
+                    db_path, case_dir / "replay_source"
+                )
+                replay_store = SqliteResumeStore.for_production(
+                    replay_path, create_schema=False
+                )
+                replay_detail = replay_store.load_task(sid)
+                self.assertEqual(
+                    [
+                        (
+                            item.point.logical_key,
+                            repr(sorted(dict(item.values).items())),
+                        )
+                        for item in replay_detail.points
+                    ],
+                    [
+                        (
+                            item.point.logical_key,
+                            repr(sorted(dict(item.values).items())),
+                        )
+                        for item in detail_kill.points
+                    ],
+                )
+                if evidence is not None:
+                    evidence.observe(
+                        "wal_bundle_replayed",
+                        bundle=replay_bundle,
+                        point_count=len(replay_detail.points),
+                        rounds=len(replay_detail.rounds),
+                    )
+
+                recovery_store = SqliteResumeStore.for_production(
+                    db_path, create_schema=False
+                )
+                recovery_instrument = _RecordingInstrument(
+                    lambda _frequency, source: source + 3.0
+                )
+                service, _adapter = _build_service(
+                    recovery_store, sid, grid, recovery_instrument
+                )
+                plan = service._plan_resume()
+                payload = service.run()
+                detail_after = recovery_store.load_task(sid)
+                summary_after = recovery_store.read_summary(sid)
+                progress_after = recovery_store.read_progress(sid)
+                self.assertIs(
+                    summary_after.delivery_status,
+                    TaskDeliveryStatus.PENDING_PUBLISH,
+                )
+                self.assertEqual(
+                    [
+                        (
+                            item.point.logical_key,
+                            repr(sorted(dict(item.values).items())),
+                        )
+                        for item in detail_after.points
+                        if item.point.scan_round == 1
+                    ],
+                    old_points,
+                    "旧轮已提交点必须原样保留只读",
+                )
+                for old_round in old_rounds:
+                    matching = [
+                        item
+                        for item in detail_after.rounds
+                        if item.scan_round == old_round[0]
+                    ]
+                    self.assertEqual(
+                        [self._round_tuple(item) for item in matching],
+                        [old_round],
+                    )
+
+                if scenario == "after_round_closed":
+                    self.assertEqual(plan.mode, "finalize_existing")
+                    self.assertEqual(recovery_instrument.measured_frequencies, [])
+                    self.assertEqual(recovery_instrument.rf_on_calls, 0)
+                    self.assertNotIn(
+                        ("setup_driver",), recovery_instrument.operations
+                    )
+                    self.assertNotIn(
+                        ("power_on_driver",), recovery_instrument.operations
+                    )
+                    self.assertEqual(
+                        len(detail_after.points), len(detail_kill.points)
+                    )
+                    self.assertEqual(
+                        {item.point.scan_round for item in detail_after.points},
+                        {1},
+                    )
+                    self.assertEqual(progress_after.scan_round, 1)
+                    self.assertEqual(set(payload["target_mapping"]), {"1.0"})
+                else:
+                    self.assertEqual(plan.mode, "run")
+                    new_round = plan.frequency_rounds[0][1]
+                    self.assertEqual(new_round, 2)
+                    self.assertTrue(recovery_instrument.measurements)
+                    self.assertEqual(
+                        set(recovery_instrument.measured_frequencies), {1.0}
+                    )
+                    self.assertEqual(progress_after.scan_round, new_round)
+                    new_points = [
+                        item
+                        for item in detail_after.points
+                        if item.point.scan_round == new_round
+                    ]
+                    new_raw = [
+                        item
+                        for item in new_points
+                        if item.point.kind == POINT_KIND_DRIVER_RAW
+                    ]
+                    new_target = [
+                        item
+                        for item in new_points
+                        if item.point.kind == POINT_KIND_TARGET
+                    ]
+                    self.assertTrue(new_raw)
+                    self.assertEqual(
+                        {item.point.target_input_dbm for item in new_target},
+                        set(targets),
+                    )
+                    self.assertEqual(
+                        {
+                            row["source_power_dbm"]
+                            for row in payload["raw_points"]["1.0"]
+                        },
+                        {
+                            item.values["source_power_dbm"]
+                            for item in new_raw
+                        },
+                    )
+                    self.assertEqual(
+                        {
+                            row["source_power_dbm"]
+                            for row in payload["target_mapping"]["1.0"]
+                        },
+                        {
+                            item.values["source_power_dbm"]
+                            for item in new_target
+                        },
+                    )
+                    self.assertEqual(
+                        {
+                            row["target_input_power_dbm"]
+                            for row in payload["target_mapping"]["1.0"]
+                        },
+                        set(targets),
+                    )
+                    self.assertEqual(
+                        recovery_store.read_formal_result_round(sid).scan_round,
+                        new_round,
+                    )
+                    if scenario == "after_target_hit":
+                        old_target_sources = {
+                            item.values["source_power_dbm"]
+                            for item in target_kill
+                        }
+                        new_target_sources = {
+                            row["source_power_dbm"]
+                            for row in payload["target_mapping"]["1.0"]
+                        }
+                        self.assertTrue(
+                            old_target_sources.isdisjoint(new_target_sources),
+                            "正式目标表不得混入旧轮目标命中",
+                        )
+
+                if evidence is not None:
+                    evidence.snapshot_database_files(
+                        "after_recovery", db_path
+                    )
+                    evidence.record_archive_state(
+                        "after_recovery", recovery_store, sid
+                    )
+                    evidence.record_ports(
+                        "resume_recovery_instrument", recovery_instrument
+                    )
+                    evidence.observe_publish(
+                        "after_recovery",
+                        plan_mode=plan.mode,
+                        scan_round=progress_after.scan_round,
+                        payload_target_sources=sorted(
+                            {
+                                row["source_power_dbm"]
+                                for row in payload["target_mapping"]["1.0"]
+                            }
+                        ),
+                        payload_raw_sources=sorted(
+                            {
+                                row["source_power_dbm"]
+                                for row in payload["raw_points"]["1.0"]
+                            }
+                        ),
+                        formal_result_round=(
+                            None
+                            if detail_after.formal_result_round is None
+                            else detail_after.formal_result_round.scan_round
+                        ),
+                        delivery_status=summary_after.delivery_status.value,
+                        old_round_1_points_preserved=old_points,
+                    )
+
+                if scenario == "after_raw_commit":
+                    replay_recovery_store = SqliteResumeStore.for_production(
+                        replay_path, create_schema=False
+                    )
+                    replay_instrument = _RecordingInstrument(
+                        lambda _frequency, source: source + 3.0
+                    )
+                    replay_service, _ = _build_service(
+                        replay_recovery_store,
+                        sid,
+                        grid,
+                        replay_instrument,
+                    )
+                    replay_payload = replay_service.run()
+                    self.assertEqual(replay_payload, payload)
+                    self.assertEqual(
+                        replay_recovery_store.read_summary(sid).delivery_status,
+                        TaskDeliveryStatus.PENDING_PUBLISH,
+                    )
+                    if evidence is not None:
+                        evidence.snapshot_database_files(
+                            "replay_after_recovery", replay_path
+                        )
+                        evidence.record_ports(
+                            "replay_recovery_instrument", replay_instrument
+                        )
+                        evidence.observe(
+                            "independent_replay_recovery_equal",
+                            payload_equal=replay_payload == payload,
+                            scanned_round=replay_recovery_store.read_progress(
+                                sid
+                            ).scan_round,
+                        )
+
+    def test_pending_publish_window_force_kill_recovers_unique_formal_publish(self):
+        from application.ports.stage_result_repository import MeasurementStage
+        from domain.resume.models import TaskDeliveryStatus
+        from infrastructure.persistence.sqlite_resume_store import SqliteResumeStore
+
+        tmp = self.base / "publish_kill"
+        tmp.mkdir()
+        store, repo, runs_repo, recorder, layout = _s41_env(tmp)
+        sid = _make_s41_driver_task(store, S4_RUN_ID, to_pending=True)
+        sibling_sid = _make_s41_amp_task(store, S4_RUN_ID, to_pending=True)
+        sibling_before = (
+            store.read_summary(sibling_sid).delivery_status,
+            tuple(store.read_publish_intents(sibling_sid)),
+        )
+        evidence = _c2_evidence(
+            "pending_publish_force_kill_unique_publish",
+            test="test_pending_publish_window_force_kill_recovers_unique_formal_publish",
+            scenario={
+                "description": (
+                    "驱动映射待发布窗口在 manifest 登记后挂起，父进程强杀；"
+                    "恢复后唯一正式结果与产物交付、兄弟阶段不变、重复调用不再发布"
+                ),
+                "stage": "driver_mapping",
+                "kill_phase": "after_manifest_registered",
+                "kill_mechanism": "parent multiprocessing.Process.kill() after ready marker",
+            },
+        )
+        db_path = Path(layout.resume_store_path)
+        if evidence is not None:
+            evidence.snapshot_database_files("before_child", db_path)
+            evidence.record_archive_state("before_child", store, sid)
+            evidence.observe(
+                "before_child",
+                files={
+                    key: {
+                        "size_bytes": len(value),
+                        "sha256": _sha256_bytes(value),
+                    }
+                    for key, value in _formal_files_map(tmp).items()
+                },
+            )
+
+        ready_path = tmp / "publish_ready.json"
+        log_path = tmp / "publish_child.log"
+        exitcode = _run_child_and_kill_after_ready(
+            self,
+            _child_publish_force_kill,
+            (
+                str(tmp),
+                S4_RUN_ID,
+                sid,
+                "driver_mapping",
+                "after_manifest_registered",
+                str(ready_path),
+                str(log_path),
+            ),
+            ready_path,
+        )
+        if evidence is not None:
+            evidence.record_process_log("child", log_path)
+            evidence.record_process_log("child_ready", ready_path)
+            evidence.snapshot_database_files("after_force_kill", db_path)
+            evidence.observe(
+                "child_killed",
+                exitcode=exitcode,
+                ready=json.loads(ready_path.read_text(encoding="utf-8")),
+            )
+
+        ro = open_resume_store(
+            runs_repo, S4_RUN_ID, read_only=True, create_schema=False
+        )
+        intents_kill = ro.read_publish_intents(sid)
+        summary_kill = ro.read_summary(sid)
+        files_kill = _formal_files_map(tmp)
+        manifest_kill = runs_repo.load_manifest(S4_RUN_ID)
+        self.assertIs(summary_kill.delivery_status, TaskDeliveryStatus.PENDING_PUBLISH)
+        self.assertEqual(len(intents_kill), 1)
+        self.assertEqual(intents_kill[0]["status"], "pending")
+        self.assertEqual(len(files_kill), 1)
+        target_rel, target_bytes = next(iter(files_kill.items()))
+        self.assertEqual(
+            _sha256_bytes(target_bytes), intents_kill[0]["planned_sha256"]
+        )
+        self.assertIsNotNone(manifest_kill.stage("driver_mapping").result)
+        if evidence is not None:
+            evidence.record_archive_state("after_force_kill", ro, sid)
+            evidence.observe_publish(
+                "after_force_kill",
+                delivery_status=summary_kill.delivery_status.value,
+                intents=[_c2_json_value(dict(row)) for row in intents_kill],
+                formal_files={
+                    key: {
+                        "size_bytes": len(value),
+                        "sha256": _sha256_bytes(value),
+                    }
+                    for key, value in files_kill.items()
+                },
+                manifest_stage_result=manifest_kill.stage("driver_mapping").result,
+                manifest_artifacts=[
+                    _c2_json_value(item) for item in manifest_kill.artifacts
+                ],
+            )
+
+        services = _s41_services(tmp, runs_repo)
+        confirmations = {
+            **_all_confirmations(),
+            "config_action": "restore_frozen",
+        }
+        out = services.explicit_continue_recover(
+            sid, confirmations=confirmations
+        )
+        self.assertTrue(out.success, out)
+        self.assertEqual(out.delivery_status, "DELIVERED")
+        files_after = _formal_files_map(tmp)
+        self.assertEqual(set(files_after), {target_rel})
+        self.assertEqual(files_after[target_rel], target_bytes)
+        self.assertEqual(
+            len(repo.list_results(MeasurementStage.DRIVER_MAPPING)), 1
+        )
+        manifest_after = runs_repo.load_manifest(S4_RUN_ID)
+        self.assertIsNotNone(manifest_after.stage("driver_mapping").result)
+        _assert_completed_csv_report(
+            self, runs_repo, S4_RUN_ID, "driver_mapping"
+        )
+        intents_after = open_resume_store(
+            runs_repo, S4_RUN_ID, read_only=True, create_schema=False
+        ).read_publish_intents(sid)
+        self.assertEqual(len(intents_after), 1)
+        self.assertEqual(intents_after[0]["status"], "registered")
+        self.assertEqual(
+            (
+                store.read_summary(sibling_sid).delivery_status,
+                tuple(store.read_publish_intents(sibling_sid)),
+            ),
+            sibling_before,
+            "目标阶段发布不得改写兄弟阶段状态/意图",
+        )
+
+        # 重复恢复/再次发布：幂等，不产生第二份正式结果或第二次交付转换。
+        transition_calls: list[tuple[Any, Any]] = []
+        original_transition = SqliteResumeStore.transition_delivery_status
+
+        def spy_transition(store_self, request, *args, **kwargs):
+            transition_calls.append((request.expected_current, request.target))
+            return original_transition(store_self, request, *args, **kwargs)
+
+        with patch.object(
+            SqliteResumeStore,
+            "transition_delivery_status",
+            new=spy_transition,
+        ):
+            again = services.explicit_continue_recover(
+                sid, confirmations=confirmations
+            )
+            again_mgmt = services.management_recover(sid)
+        self.assertTrue(again.success, again)
+        self.assertTrue(again_mgmt.success, again_mgmt)
+        self.assertEqual(
+            _formal_files_map(tmp), files_after, "重复恢复不得重写正式结果"
+        )
+        self.assertEqual(len(repo.list_results(MeasurementStage.DRIVER_MAPPING)), 1)
+        self.assertEqual(
+            len(
+                open_resume_store(
+                    runs_repo, S4_RUN_ID, read_only=True, create_schema=False
+                ).read_publish_intents(sid)
+            ),
+            1,
+        )
+        self.assertFalse(
+            any(
+                frm is TaskDeliveryStatus.DELIVERED
+                for frm, _to in transition_calls
+            ),
+            "已交付后重复恢复不得再离开 DELIVERED",
+        )
+        if evidence is not None:
+            evidence.snapshot_database_files("after_recovery", db_path)
+            evidence.record_archive_state(
+                "after_recovery",
+                open_resume_store(
+                    runs_repo, S4_RUN_ID, read_only=True, create_schema=False
+                ),
+                sid,
+            )
+            evidence.observe_publish(
+                "after_recovery",
+                recovery_outcome={
+                    "entry": getattr(out, "entry", None),
+                    "success": out.success,
+                    "window": getattr(out, "window", None),
+                    "rule": getattr(out, "rule", None),
+                    "delivery_status": out.delivery_status,
+                    "intent": _c2_json_value(getattr(out, "intent", None)),
+                    "measurement_id": getattr(out, "measurement_id", None),
+                    "reference": _c2_json_value(
+                        getattr(out, "reference", None)
+                    ),
+                },
+                formal_files={
+                    key: {
+                        "size_bytes": len(value),
+                        "sha256": _sha256_bytes(value),
+                    }
+                    for key, value in files_after.items()
+                },
+                intents=[_c2_json_value(dict(row)) for row in intents_after],
+                manifest_stage_result=manifest_after.stage("driver_mapping").result,
+                manifest_artifacts=[
+                    _c2_json_value(item) for item in manifest_after.artifacts
+                ],
+                repeated_recovery_transition_calls=[
+                    (str(frm), str(to)) for frm, to in transition_calls
+                ],
+                repeated_outcome_success=again.success,
+                management_outcome_success=again_mgmt.success,
+                result_count=len(
+                    repo.list_results(MeasurementStage.DRIVER_MAPPING)
+                ),
+            )
